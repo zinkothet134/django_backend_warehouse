@@ -3,7 +3,7 @@ from rest_framework import viewsets
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework import status
-from accounts.permissions import isWarehouseStaff # Pulling the security rule we built earlier
+from accounts.permissions import isWarehouseStaff
 from .models import WarehouseLocation, Stock
 from .serializers import WarehouseLocationSerializer, StockSerializer
 from .pagination import InventoryPagination
@@ -36,7 +36,7 @@ class StockViewSet(DynamicInventoryViewSet):
     # 2. Map the relationships for the search bar
     search_fields = [
         'variant__sku',            # Search by exact SKU
-        'variant__color',          # Search by color
+        # 'variant__color' has been REMOVED because the Variant model now uses dynamic JSON 'attributes'
         'variant__product__name',  # Cross the relationships to search the parent Product name
         'location__name'           # Search by Warehouse/Store location name
     ]
