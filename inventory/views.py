@@ -8,6 +8,7 @@ from .models import WarehouseLocation, Stock
 from .serializers import WarehouseLocationSerializer, StockSerializer
 from .pagination import InventoryPagination
 from rest_framework import filters
+from django_filters.rest_framework import DjangoFilterBackend
 
 class DynamicInventoryViewSet(viewsets.ModelViewSet):
     def get_permissions(self):
@@ -26,12 +27,13 @@ class WarehouseLocationViewSet(DynamicInventoryViewSet):
 
 class StockViewSet(DynamicInventoryViewSet):
     # 'select_related' fixes the "N+1 Query Problem", making your database lookups lightning fast
-    queryset = Stock.objects.select_related('variant__product', 'location').all().order_by('-id')
+    queryset = Stock.objects.select_related('variant__product', 'location').all().order_by('variant__product__name','-id')
     serializer_class = StockSerializer
     pagination_class = InventoryPagination
 
     # 1. Enable the search filter
-    filter_backends = [filters.SearchFilter]
+    filter_backends = [filters.SearchFilter, DjangoFilterBackend]
+    filterset_fields = ['variant', 'location']
     
     # 2. Map the relationships for the search bar
     search_fields = [
