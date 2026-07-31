@@ -47,7 +47,7 @@ class StockViewSet(DynamicInventoryViewSet):
         # 🌟 select_related keeps it fast, filter() hides the deleted items!
         return Stock.objects.select_related('variant__product', 'location').filter(
             variant__product__is_active=True
-        ).order_by('-id')
+        ).order_by('variant__product__name', '-id')
 
     # 🌟 ADD THE CUSTOM CREATE METHOD HERE:
     def create(self, request, *args, **kwargs):
