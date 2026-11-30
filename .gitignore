@@ -1,4 +1,14 @@
 .env
+.venv
 db.sqlite3
 
 sqlite_backup.json
+
+.env
+.env.*
+!.env.example
+.venv/
+env/
+__pycache__/
+*.pyc
+*.zip

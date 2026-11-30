@@ -1,5 +1,8 @@
 # inventory/views.py
 from rest_framework import viewsets
+from django.db import transaction
+from django.db.models import F
+from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework import status
@@ -49,28 +52,38 @@ class StockViewSet(DynamicInventoryViewSet):
             variant__product__is_active=True
         ).order_by('variant__product__name', '-id')
 
-    # 🌟 ADD THE CUSTOM CREATE METHOD HERE:
+    @transaction.atomic
     def create(self, request, *args, **kwargs):
-        variant_id = request.data.get('variant')
-        location_id = request.data.get('location')
-        
-        # Safely convert the incoming quantity to an integer
-        try:
-            qty_to_add = int(request.data.get('quantity_on_hand', 0))
-        except (ValueError, TypeError):
-            qty_to_add = 0
+        """Receive stock without losing counts on concurrent receipts.
 
-        # 1. Check if this shoe already exists at this warehouse location
-        existing_stock = Stock.objects.filter(variant_id=variant_id, location_id=location_id).first()
+        Like the original API, POST for an existing variant/location ADDS
+        to that row. Reject zero/negative counts; never use this endpoint for
+        supplier returns (use the audited purchasing dispatch endpoint).
+        """
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        attrs = serializer.validated_data
+        incoming = attrs.get("quantity_on_hand", 0)
+        if incoming <= 0:
+            raise ValidationError({
+                "quantity_on_hand": "Provide a strictly positive received quantity."
+            })
 
-        if existing_stock:
-            # 2. IF IT EXISTS: Just add the new quantity to the old quantity!
-            existing_stock.quantity_on_hand += qty_to_add
-            existing_stock.save()
-            
-            # Return the updated data to the frontend
-            serializer = self.get_serializer(existing_stock)
-            return Response(serializer.data, status=status.HTTP_200_OK)
+        stock, created = Stock.objects.get_or_create(
+            variant=attrs["variant"],
+            location=attrs["location"],
+            defaults={
+                "quantity_on_hand": incoming,
+                "low_stock_threshold": attrs.get("low_stock_threshold", 5),
+            },
+        )
+        if created:
+            return Response(self.get_serializer(stock).data, status=status.HTTP_201_CREATED)
 
-        # 3. IF IT DOES NOT EXIST: Let Django create a brand new row normally
-        return super().create(request, *args, **kwargs)
+        # PostgreSQL atomic increment: protect other receipts / sale / return
+        # updates even if they happen in other requests at the same time.
+        Stock.objects.filter(pk=stock.pk).update(
+            quantity_on_hand=F("quantity_on_hand") + incoming
+        )
+        stock.refresh_from_db()
+        return Response(self.get_serializer(stock).data, status=status.HTTP_200_OK)

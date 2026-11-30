@@ -1,5 +1,19 @@
+"""Purchasing, supplier payments and supplier-return requests.
+
+Financial records are tenant-local because django-tenants routes these models to
+its current PostgreSQL schema. Return requests intentionally do not move stock.
+"""
+from decimal import Decimal
+
+from django.conf import settings
+from django.core.validators import MinValueValidator
 from django.db import models
+from django.utils import timezone
+
 from products.models import ProductVariant
+
+ZERO = Decimal("0.00")
+
 
 class Supplier(models.Model):
     name = models.CharField(max_length=255)
@@ -12,28 +26,185 @@ class Supplier(models.Model):
     def __str__(self):
         return self.name
 
+
 class PurchaseOrder(models.Model):
     STATUS_CHOICES = [
-        ('DRAFT', 'Draft'),
-        ('ORDERED', 'Ordered'),
-        ('RECEIVED', 'Received'),
-        ('CANCELLED', 'Cancelled'),
+        ("DRAFT", "Draft"),
+        ("ORDERED", "Ordered"),
+        ("RECEIVED", "Received"),
+        ("CANCELLED", "Cancelled"),
     ]
 
-    supplier = models.ForeignKey(Supplier, on_delete=models.CASCADE, related_name='purchase_orders')
+    # PROTECT prevents deleting a supplier with financial purchase records.
+    supplier = models.ForeignKey(
+        Supplier, on_delete=models.PROTECT, related_name="purchase_orders"
+    )
     order_date = models.DateTimeField(auto_now_add=True)
     expected_delivery = models.DateField(blank=True, null=True)
-    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='DRAFT')
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="DRAFT")
     notes = models.TextField(blank=True, null=True)
+    payment_due_date = models.DateField(blank=True, null=True)
+
+    # Existing POs have no payment history: never assume they are unpaid.
+    # New orders are initialized to True in PurchaseOrderSerializer.create().
+    payment_tracking_verified = models.BooleanField(default=False, editable=False)
+
+    @property
+    def total_amount(self):
+        return sum(
+            (item.quantity * item.unit_cost for item in self.items.all()), ZERO
+        )
+
+    @property
+    def amount_paid(self):
+        return sum((payment.amount for payment in self.payments.all()), ZERO)
+
+    @property
+    def balance_due(self):
+        if not self.payment_tracking_verified:
+            return None
+        return max(ZERO, self.total_amount - self.amount_paid)
+
+    @property
+    def payment_status(self):
+        if not self.payment_tracking_verified:
+            return "UNVERIFIED"
+        if self.total_amount <= ZERO or self.amount_paid >= self.total_amount:
+            return "PAID"
+        return "UNPAID" if self.amount_paid == ZERO else "PARTIAL"
 
     def __str__(self):
         return f"PO #{self.id} - {self.supplier.name} ({self.status})"
 
+
 class PurchaseOrderItem(models.Model):
-    purchase_order = models.ForeignKey(PurchaseOrder, on_delete=models.CASCADE, related_name='items')
-    product_variant = models.ForeignKey(ProductVariant, on_delete=models.PROTECT, related_name='purchase_items')
-    quantity = models.PositiveIntegerField()
-    unit_cost = models.DecimalField(max_digits=10, decimal_places=2)
+    purchase_order = models.ForeignKey(
+        PurchaseOrder, on_delete=models.CASCADE, related_name="items"
+    )
+    product_variant = models.ForeignKey(
+        ProductVariant, on_delete=models.PROTECT, related_name="purchase_items"
+    )
+    quantity = models.PositiveIntegerField(validators=[MinValueValidator(1)])
+    unit_cost = models.DecimalField(
+        max_digits=10, decimal_places=2, validators=[MinValueValidator(ZERO)]
+    )
+
+    @property
+    def line_total(self):
+        return self.quantity * self.unit_cost
 
     def __str__(self):
         return f"{self.quantity}x {self.product_variant.sku} for PO #{self.purchase_order.id}"
+
+
+class SupplierPayment(models.Model):
+    METHOD_CHOICES = [
+        ("CASH", "Cash"),
+        ("BANK", "Bank transfer"),
+        ("CARD", "Card"),
+        ("OTHER", "Other"),
+    ]
+
+    purchase_order = models.ForeignKey(
+        PurchaseOrder, on_delete=models.PROTECT, related_name="payments"
+    )
+    amount = models.DecimalField(
+        max_digits=14, decimal_places=2,
+        validators=[MinValueValidator(Decimal("0.01"))],
+    )
+    method = models.CharField(max_length=12, choices=METHOD_CHOICES, default="CASH")
+    paid_on = models.DateField(default=timezone.localdate)
+    reference = models.CharField(max_length=100)
+    notes = models.TextField(blank=True)
+    # Opening-balance entries acknowledge payments made before tracking existed.
+    is_opening_record = models.BooleanField(default=False)
+    recorded_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
+        null=True, blank=True, related_name="supplier_payments_recorded"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["purchase_order", "reference"],
+                name="uniq_supplier_payment_reference_per_po",
+            ),
+        ]
+
+    def __str__(self):
+        return f"Payment {self.pk} for PO #{self.purchase_order_id}"
+
+
+class SupplierReturnRequest(models.Model):
+    """Return request: physical dispatch is recorded separately, never an automatic credit."""
+    REASON_CHOICES = [
+        ("DAMAGED", "Damaged or defective"),
+        ("WRONG_SIZE", "Wrong size"),
+        ("WRONG_PRODUCT", "Wrong product"),
+        ("OTHER", "Other"),
+    ]
+    STATUS_CHOICES = [
+        ("REQUESTED", "Requested"),
+        ("RETURNED", "Dispatched to supplier"),
+        ("CANCELLED", "Cancelled"),
+    ]
+
+    purchase_order = models.ForeignKey(
+        PurchaseOrder, on_delete=models.PROTECT, related_name="return_requests"
+    )
+    purchase_order_item = models.ForeignKey(
+        PurchaseOrderItem, on_delete=models.PROTECT,
+        related_name="return_requests",
+    )
+    quantity = models.PositiveIntegerField(validators=[MinValueValidator(1)])
+    reason = models.CharField(max_length=20, choices=REASON_CHOICES)
+    notes = models.TextField(blank=True)
+    status = models.CharField(
+        max_length=12, choices=STATUS_CHOICES, default="REQUESTED"
+    )
+    requested_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
+        null=True, blank=True, related_name="supplier_returns_requested"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]
+
+    @property
+    def estimated_value(self):
+        return self.quantity * self.purchase_order_item.unit_cost
+
+    def __str__(self):
+        return f"Return request #{self.pk} for PO #{self.purchase_order_id}"
+
+
+class SupplierReturnDispatch(models.Model):
+    """One audited physical stock deduction for one confirmed supplier return.
+
+    A supplier credit note or refund is a DIFFERENT financial event; sending
+    products back must not silently reduce the supplier payable balance.
+    """
+    return_request = models.OneToOneField(
+        SupplierReturnRequest, on_delete=models.PROTECT,
+        related_name="dispatch",
+    )
+    stock = models.ForeignKey(
+        "inventory.Stock", on_delete=models.PROTECT,
+        related_name="supplier_return_dispatches",
+    )
+    quantity = models.PositiveIntegerField(validators=[MinValueValidator(1)])
+    notes = models.TextField(blank=True)
+    processed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True,
+        blank=True, related_name="supplier_returns_dispatched",
+    )
+    processed_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-processed_at", "-pk"]
+
+    def __str__(self):
+        return f"Dispatch #{self.pk} for return #{self.return_request_id}"

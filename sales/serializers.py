@@ -1,183 +1,234 @@
-# sales/serializers.py
 from decimal import Decimal
 
 from django.db import transaction
 from rest_framework import serializers
+from rest_framework.exceptions import PermissionDenied
 
 from inventory.models import Stock
-from .models import Order, OrderItem, Customer
+from .models import Customer, Order, OrderItem, OrderPayment
+
+
+def can_override_unit_price(user):
+    """Authorize based on server-side tenant user roles, never posted role data."""
+    return bool(
+        user is not None
+        and user.is_authenticated
+        and user.is_active
+        and (user.is_superuser or getattr(user, "role", None) == "ADMIN")
+    )
 
 
 class OrderItemSerializer(serializers.ModelSerializer):
     sku = serializers.ReadOnlyField(source="variant.sku")
     product_name = serializers.ReadOnlyField(source="variant.product.name")
-
     line_total = serializers.ReadOnlyField()
     cost_total = serializers.ReadOnlyField()
     profit_total = serializers.ReadOnlyField()
 
+    # Optional for older frontend clients; the server uses the standard price
+    # when the field is omitted.
+    price_at_sale = serializers.DecimalField(
+        max_digits=10, decimal_places=2,
+        min_value=Decimal("0.01"), required=False,
+    )
+    quantity = serializers.IntegerField(min_value=1)
+
     class Meta:
         model = OrderItem
         fields = [
-            "id",
-            "variant",
-            "sku",
-            "product_name",
-            "quantity",
-            "price_at_sale",
-            "cost_at_sale",
-            "line_total",
-            "cost_total",
-            "profit_total",
+            "id", "variant", "sku", "product_name", "quantity",
+            "price_at_sale", "cost_at_sale", "line_total",
+            "cost_total", "profit_total",
         ]
         read_only_fields = [
-            "cost_at_sale",
-            "line_total",
-            "cost_total",
-            "profit_total",
+            "cost_at_sale", "line_total", "cost_total", "profit_total",
         ]
+
+
+class OrderPaymentSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = OrderPayment
+        fields = [
+            "id", "amount", "payment_method", "notes", "received_by",
+            "source", "client_reference", "created_at",
+        ]
+        read_only_fields = fields
+
+
+class CollectPaymentSerializer(serializers.Serializer):
+    amount = serializers.DecimalField(
+        max_digits=10, decimal_places=2, min_value=Decimal("0.01"),
+    )
+    payment_method = serializers.CharField(max_length=50)
+    notes = serializers.CharField(required=False, allow_blank=True, max_length=2000)
+    # Required for retry safety, e.g. crypto.randomUUID() in React.
+    client_reference = serializers.UUIDField()
 
 
 class OrderSerializer(serializers.ModelSerializer):
     items = OrderItemSerializer(many=True)
-    cashier_name = serializers.CharField(
-        source="cashier.username",
-        read_only=True,
+    payments = OrderPaymentSerializer(many=True, read_only=True)
+    cashier_name = serializers.CharField(source="cashier", read_only=True)
+    customer_email = serializers.EmailField(write_only=True, required=False, allow_blank=True)
+    customer_phone = serializers.CharField(write_only=True, required=False, allow_blank=True)
+    customer_address = serializers.CharField(write_only=True, required=False, allow_blank=True)
+    amount_paid = serializers.DecimalField(
+        max_digits=10, decimal_places=2,
+        min_value=Decimal("0.00"), required=False,
     )
-
-    customer_email = serializers.EmailField(
-        write_only=True,
-        required=False,
-        allow_blank=True,
-    )
-    customer_phone = serializers.CharField(
-        write_only=True,
-        required=False,
-        allow_blank=True,
-    )
-    customer_address = serializers.CharField(
-        write_only=True,
-        required=False,
-        allow_blank=True,
+    balance_due = serializers.DecimalField(
+        max_digits=10, decimal_places=2, read_only=True, allow_null=True,
     )
 
     class Meta:
         model = Order
         fields = [
-            "id",
-            "cashier",
-            "cashier_name",
-            "customer",
-            "customer_name",
-            "status",
-            "total_amount",
-            "payment_method",
-            "created_at",
-            "items",
-            "order_type",
-            "customer_email",
-            "customer_phone",
-            "customer_address",
+            "id", "cashier", "cashier_name", "customer", "customer_name",
+            "status", "total_amount", "payment_method", "created_at",
+            "items", "order_type", "customer_email", "customer_phone",
+            "customer_address", "amount_paid", "balance_due",
+            "payment_status", "payment_due_date", "payment_notes", "payments",
         ]
-        read_only_fields = ["cashier", "total_amount"]
+        read_only_fields = [
+            "cashier", "status", "total_amount", "payment_status", "balance_due",
+            "created_at", "payments",
+        ]
+
+    def validate_items(self, value):
+        if not value:
+            raise serializers.ValidationError("An order must contain at least one item.")
+        variants = [item["variant"].pk for item in value]
+        if len(variants) != len(set(variants)):
+            raise serializers.ValidationError("Combine duplicate variants into one cart line.")
+        return value
+
+    def update(self, instance, validated_data):
+        # Financial/stock changes must never bypass the payment ledger or
+        # checkout stock deductions. Use a dedicated refund workflow later.
+        raise serializers.ValidationError(
+            "Orders cannot be edited after checkout. Use the payments endpoint for collections."
+        )
 
     @transaction.atomic
     def create(self, validated_data):
         items_data = validated_data.pop("items")
+        initial_paid = validated_data.pop("amount_paid", None)
+        c_email = (validated_data.pop("customer_email", "") or "").strip()
+        c_phone = (validated_data.pop("customer_phone", "") or "").strip()
+        c_address = (validated_data.pop("customer_address", "") or "").strip()
+        c_name = (validated_data.pop("customer_name", "") or "").strip()
+        customer = validated_data.pop("customer", None)
+        request = self.context.get("request")
 
-        c_email = validated_data.pop("customer_email", None)
-        c_phone = validated_data.pop("customer_phone", None)
-        c_address = validated_data.pop("customer_address", None)
-        c_name = validated_data.get("customer_name", "")
+        # Validate negotiated prices and available stock before writing an order.
+        # These rows are locked to avoid stock races between simultaneous cashiers.
+        prepared = []
+        total = Decimal("0.00")
+        for item in sorted(items_data, key=lambda data: data["variant"].pk):
+            variant = item["variant"]
+            quantity = item["quantity"]
+            list_price = (
+                variant.wholesale_price if validated_data.get("order_type") == "WHOLESALE"
+                else variant.retail_price
+            )
+            list_price = Decimal(str(list_price))
+            requested_price = item.get("price_at_sale", list_price)
 
-        customer_instance = validated_data.get("customer")
+            if requested_price != list_price:
+                if not request or not can_override_unit_price(request.user):
+                    raise PermissionDenied(
+                        "Only a business Admin can override a POS unit price."
+                    )
 
-        if not customer_instance and c_name:
-            if c_email:
-                customer_instance = Customer.objects.filter(
-                    email=c_email,
-                ).first()
-
-            if not customer_instance:
-                customer_instance = Customer.objects.create(
-                    name=c_name,
-                    email=c_email or None,
-                    phone=c_phone,
-                    address=c_address,
-                )
-
-        validated_data["customer"] = customer_instance
-
-        order = Order.objects.create(**validated_data)
-        calculated_total = Decimal("0.00")
-
-        for item_data in items_data:
-            variant = item_data["variant"]
-            qty = item_data["quantity"]
-
-            # The backend controls the final selling price.
-            # This prevents a user from manually changing prices in the browser.
-            if order.order_type == "WHOLESALE":
-                price_at_sale = variant.wholesale_price
-            else:
-                price_at_sale = variant.retail_price
-
-            # Lock the stock row during checkout to reduce overselling risk.
-            stock_record = (
+            stock = (
                 Stock.objects.select_for_update()
-                .filter(
-                    variant=variant,
-                    quantity_on_hand__gte=qty,
-                )
-                .first()
+                .filter(variant=variant, quantity_on_hand__gte=quantity)
+                .order_by("pk").first()
             )
+            if not stock:
+                raise serializers.ValidationError({
+                    "items": f"Insufficient stock for SKU: {variant.sku}."
+                })
 
-            if not stock_record:
-                raise serializers.ValidationError(
-                    {
-                        "items": (
-                            f"Insufficient stock for SKU: {variant.sku}. "
-                            "Cannot complete order."
-                        )
-                    }
+            prepared.append((variant, stock, quantity, requested_price))
+            total += requested_price * quantity
+
+        # Keep the existing model's monetary precision.
+        if total <= 0 or total > Decimal("99999999.99"):
+            raise serializers.ValidationError({"items": "Order total is outside supported limits."})
+
+        paid = total if initial_paid is None else initial_paid
+        if paid > total:
+            raise serializers.ValidationError({
+                "amount_paid": ["Amount paid cannot exceed the final order total."]
+            })
+        due = total - paid
+
+        if customer:
+            c_name = c_name or customer.name
+            c_phone = c_phone or (customer.phone or "")
+            c_email = c_email or (customer.email or "")
+        if due > 0 and (not c_name or not (c_email or c_phone)):
+            raise serializers.ValidationError({
+                "customer_name": [
+                    "A customer name and phone number or email are required for credit sales."
+                ]
+            })
+
+        if not customer and c_name:
+            if c_email:
+                customer = Customer.objects.filter(email=c_email).first()
+            if not customer:
+                customer = Customer.objects.create(
+                    name=c_name, email=c_email or None,
+                    phone=c_phone or None, address=c_address or None,
                 )
 
+        payment_due_date = validated_data.pop("payment_due_date", None)
+        payment_notes = validated_data.pop("payment_notes", "")
+        order = Order.objects.create(
+            **validated_data,
+            customer=customer,
+            customer_name=c_name or None,
+            total_amount=total,
+            amount_paid=paid,
+            payment_status=("PAID" if due == 0 else "UNPAID" if paid == 0 else "PARTIAL"),
+            payment_due_date=payment_due_date if due > 0 else None,
+            payment_notes=payment_notes,
+        )
+
+        for variant, stock, quantity, requested_price in prepared:
             OrderItem.objects.create(
-                order=order,
-                variant=variant,
-                quantity=qty,
-                price_at_sale=price_at_sale,
-                cost_at_sale=variant.cost_price,
+                order=order, variant=variant, quantity=quantity,
+                price_at_sale=requested_price,
+                cost_at_sale=variant.cost_price or Decimal("0.00"),
             )
+            stock.quantity_on_hand -= quantity
+            stock.save(update_fields=["quantity_on_hand"])
 
-            calculated_total += price_at_sale * qty
-
-            stock_record.quantity_on_hand -= qty
-            stock_record.save(update_fields=["quantity_on_hand"])
-
-        order.total_amount = calculated_total
-        order.save(update_fields=["total_amount"])
-
+        if paid > 0:
+            OrderPayment.objects.create(
+                order=order, amount=paid,
+                payment_method=order.payment_method,
+                notes=payment_notes,
+                received_by=str(request.user) if request else (order.cashier or ""),
+                source="CHECKOUT",
+            )
         return order
 
 
 class CustomerSerializer(serializers.ModelSerializer):
     total_orders = serializers.IntegerField(read_only=True)
     total_spent = serializers.DecimalField(
-        max_digits=12,
-        decimal_places=2,
-        read_only=True,
+        max_digits=12, decimal_places=2, read_only=True,
+    )
+    outstanding_balance = serializers.DecimalField(
+        max_digits=12, decimal_places=2, read_only=True,
     )
 
     class Meta:
         model = Customer
         fields = [
-            "id",
-            "name",
-            "email",
-            "phone",
-            "address",
-            "total_orders",
-            "total_spent",
-            "created_at",
+            "id", "name", "email", "phone", "address",
+            "total_orders", "total_spent", "outstanding_balance", "created_at",
         ]

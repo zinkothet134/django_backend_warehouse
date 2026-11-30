@@ -1,7 +1,81 @@
 from django.contrib import admin
-from .models import Customer, Order, OrderItem
-# Register your models here.
+from .models import Customer, Order, OrderItem, OrderPayment
 
-admin.site.register(Customer)
-admin.site.register(Order)
-admin.site.register(OrderItem)
+
+class OrderItemInline(admin.TabularInline):
+    model = OrderItem
+    extra = 0
+    can_delete = False
+    fields = ("variant", "quantity", "price_at_sale", "cost_at_sale")
+    readonly_fields = fields
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+
+class OrderPaymentInline(admin.TabularInline):
+    model = OrderPayment
+    extra = 0
+    can_delete = False
+    fields = ("amount", "payment_method", "source", "received_by", "notes", "created_at")
+    readonly_fields = fields
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(Order)
+class OrderAdmin(admin.ModelAdmin):
+    list_display = (
+        "id", "customer_name", "order_type", "total_amount", "amount_paid",
+        "payment_status", "payment_due_date", "created_at",
+    )
+    list_filter = ("order_type", "status", "payment_status")
+    search_fields = ("customer_name", "cashier")
+    readonly_fields = (
+        "customer", "customer_name", "order_type", "payment_method", "status",
+        "total_amount", "amount_paid", "payment_status", "payment_due_date",
+        "payment_notes", "cashier", "created_at",
+    )
+    inlines = (OrderItemInline, OrderPaymentInline)
+
+    def has_add_permission(self, request):
+        # New orders must pass through stock deduction / payment recording.
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        # A deletion would remove financial history without reversing stock.
+        return False
+
+
+@admin.register(OrderItem)
+class OrderItemAdmin(admin.ModelAdmin):
+    list_display = ("id", "order", "variant", "quantity", "price_at_sale")
+    readonly_fields = ("order", "variant", "quantity", "price_at_sale", "cost_at_sale")
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(OrderPayment)
+class OrderPaymentAdmin(admin.ModelAdmin):
+    list_display = ("id", "order", "amount", "payment_method", "source", "created_at")
+    readonly_fields = (
+        "order", "amount", "payment_method", "notes", "received_by",
+        "source", "client_reference", "created_at",
+    )
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(Customer)
+class CustomerAdmin(admin.ModelAdmin):
+    list_display = ("id", "name", "email", "phone", "created_at")
+    search_fields = ("name", "email", "phone")

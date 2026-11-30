@@ -1,4 +1,8 @@
-from rest_framework import viewsets, filters
+from rest_framework import viewsets, filters, status
+from rest_framework.decorators import action
+from rest_framework.exceptions import PermissionDenied
+from django.shortcuts import get_object_or_404
+from django.db import transaction, IntegrityError
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -11,8 +15,11 @@ from decimal import Decimal
 
 # 🌟 IMPORTANT: Adjust these imports to match your actual file structure!
 # If Customer is in a different app (like 'users.models'), import it from there.
-from .models import Order, OrderItem, Customer 
-from .serializers import OrderSerializer, CustomerSerializer
+from .models import Order, OrderItem, Customer, OrderPayment
+from .serializers import (
+    OrderSerializer, CustomerSerializer,
+    OrderPaymentSerializer, CollectPaymentSerializer,
+)
 from .pagination import StandardResultsSetPagination
 
 # ==========================================
@@ -20,7 +27,12 @@ from .pagination import StandardResultsSetPagination
 # ==========================================
 
 class OrderViewSet(viewsets.ModelViewSet):
-    queryset = Order.objects.all().order_by('-created_at')
+    # Financial records must not be rewritten or deleted through generic PATCH/DELETE.
+    # Later implement refunds / voids as distinct audited workflows.
+    http_method_names = ["get", "post", "head", "options"]
+    queryset = Order.objects.all().prefetch_related(
+        "items__variant__product", "payments",
+    ).order_by('-created_at')
     serializer_class = OrderSerializer
     permission_classes = [IsAuthenticated]
 
@@ -30,17 +42,91 @@ class OrderViewSet(viewsets.ModelViewSet):
     # 👈 3. Enable the filter backends
     filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]
     # 👈 4. Exact match filters (Great for dropdowns in React)
-    filterset_fields = ['status', 'order_type', 'payment_method', 'cashier']
+    filterset_fields = ['status', 'order_type', 'payment_method', 'cashier', 'payment_status', 'payment_due_date']
     
     # 👈 5. Text search fields (Great for a search bar in React)
     # The double underscore allows you to search across foreign keys!
-    search_fields = ['customer_name', 'customer__name', 'customer__email', 'customer__phone', 'cashier__username']
+    search_fields = ['customer_name', 'customer__name', 'customer__email', 'customer__phone', 'cashier']
     
     # 👈 6. Optional: Allow React to sort columns
-    ordering_fields = ['created_at']
+    ordering_fields = ['created_at', 'payment_due_date']
     def perform_create(self, serializer):
-    # self.request.user is the person currently logged in (via their JWT token)
-        serializer.save(cashier=self.request.user)
+        # 'cashier' is a CharField in the current schema (not an Account FK).
+        serializer.save(cashier=str(self.request.user))
+
+    @action(detail=True, methods=["get", "post"], url_path="payments")
+    def payments(self, request, pk=None):
+        """List collections, or record one idempotent follow-up collection."""
+        if request.method == "GET":
+            order = self.get_object()
+            return Response(OrderPaymentSerializer(order.payments.all(), many=True).data)
+
+        if not request.user.has_perm("sales.add_orderpayment"):
+            raise PermissionDenied("You are not authorized to record customer payments.")
+
+        serializer = CollectPaymentSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        try:
+            with transaction.atomic():
+                order = get_object_or_404(Order.objects.select_for_update(), pk=pk)
+                self.check_object_permissions(request, order)
+                prior = OrderPayment.objects.filter(
+                    client_reference=data["client_reference"]
+                ).first()
+                if prior:
+                    if (prior.order_id != order.pk or prior.amount != data["amount"]
+                            or prior.payment_method != data["payment_method"]
+                            or prior.notes != data.get("notes", "")):
+                        return Response(
+                            {"detail": "This payment reference has already been used."},
+                            status=status.HTTP_409_CONFLICT,
+                        )
+                    return Response(
+                        OrderSerializer(order, context={"request": request}).data,
+                        status=status.HTTP_200_OK,
+                    )
+
+                if order.status != "COMPLETED":
+                    return Response(
+                        {"detail": "Payments can only be collected for completed sales."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                if order.payment_status == "UNVERIFIED":
+                    return Response(
+                        {"detail": "Legacy order payments must be reconciled first."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                if data["amount"] > order.balance_due:
+                    return Response(
+                        {"amount": ["Collection exceeds the remaining balance."]},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+                OrderPayment.objects.create(
+                    order=order,
+                    amount=data["amount"],
+                    payment_method=data["payment_method"],
+                    notes=data.get("notes", ""),
+                    received_by=str(request.user),
+                    source="FOLLOWUP",
+                    client_reference=data["client_reference"],
+                )
+                order.amount_paid += data["amount"]
+                order.payment_status = (
+                    "PAID" if order.amount_paid == order.total_amount else "PARTIAL"
+                )
+                order.save(update_fields=["amount_paid", "payment_status"])
+                return Response(
+                    OrderSerializer(order, context={"request": request}).data,
+                    status=status.HTTP_201_CREATED,
+                )
+        except IntegrityError:
+            # Another concurrent request could have used the same UUID.
+            return Response(
+                {"detail": "Payment reference already exists. Reload the order."},
+                status=status.HTTP_409_CONFLICT,
+            )
 
 class CustomerViewSet(viewsets.ModelViewSet):
     serializer_class = CustomerSerializer
@@ -70,29 +156,21 @@ class CustomerViewSet(viewsets.ModelViewSet):
                 ),
 
                 total_spent=Coalesce(
-
+                    Sum("order__total_amount", filter=completed_orders),
+                    Value(Decimal("0.00"), output_field=DecimalField(max_digits=12, decimal_places=2)),
+                ),
+                outstanding_balance=Coalesce(
                     Sum(
-
-                        "order__total_amount",
-
-                        filter=completed_orders,
-
-                    ),
-
-                    Value(
-
-                        Decimal("0.00"),
-
-                        output_field=DecimalField(
-
-                            max_digits=12,
-
-                            decimal_places=2,
-
+                        ExpressionWrapper(
+                            F("order__total_amount") - F("order__amount_paid"),
+                            output_field=DecimalField(max_digits=12, decimal_places=2),
                         ),
-
+                        filter=Q(
+                            order__status="COMPLETED",
+                            order__payment_status__in=["UNPAID", "PARTIAL"],
+                        ),
                     ),
-
+                    Value(Decimal("0.00"), output_field=DecimalField(max_digits=12, decimal_places=2)),
                 ),
 
             )
