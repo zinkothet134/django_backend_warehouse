@@ -296,3 +296,23 @@ TENANT_DOMAIN_MODEL = "customers.Domain"
 
 # Use the public URL configuration when the request host belongs to the public schema.
 PUBLIC_SCHEMA_URLCONF = "footwear_erp.urls_public"
+
+
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "handlers": {
+        "console": {
+            "class": "logging.StreamHandler",
+            "level": "ERROR",
+        },
+    },
+    "loggers": {
+        "django.request": {
+            "handlers": ["console"],
+            "level": "ERROR",
+            "propagate": False,
+        },
+    },
+}
+
