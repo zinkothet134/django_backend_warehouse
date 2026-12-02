@@ -79,3 +79,16 @@ class OrderPaymentAdmin(admin.ModelAdmin):
 class CustomerAdmin(admin.ModelAdmin):
     list_display = ("id", "name", "email", "phone", "created_at")
     search_fields = ("name", "email", "phone")
+
+
+from .models import ReceiptPrintJob
+
+@admin.register(ReceiptPrintJob)
+class ReceiptPrintJobAdmin(admin.ModelAdmin):
+    list_display = ('id', 'order', 'printer', 'state', 'created_at', 'claimed_at')
+    list_filter = ('state',)
+    readonly_fields = ('order', 'printer', 'request_id', 'payload', 'state', 'detail', 'created_at', 'claimed_at')
+    def has_add_permission(self, request):
+        return False
+    def has_delete_permission(self, request, obj=None):
+        return False

@@ -135,3 +135,21 @@ class OrderPayment(models.Model):
 
     def __str__(self):
         return f"Payment {self.pk} on order {self.order_id}: {self.amount}"
+
+
+class ReceiptPrinter(models.Model):
+    # One local print agent per tenant for this initial release.
+    name = models.CharField(max_length=80, unique=True)
+    token_hash = models.CharField(max_length=64, unique=True, editable=False)
+    enabled = models.BooleanField(default=True)
+
+
+class ReceiptPrintJob(models.Model):
+    order = models.ForeignKey(Order, on_delete=models.PROTECT)
+    request_id = models.UUIDField(unique=True)
+    printer = models.ForeignKey(ReceiptPrinter, on_delete=models.PROTECT)
+    payload = models.JSONField()
+    state = models.CharField(max_length=12, default="PENDING", db_index=True)
+    detail = models.CharField(max_length=250, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    claimed_at = models.DateTimeField(null=True, blank=True)

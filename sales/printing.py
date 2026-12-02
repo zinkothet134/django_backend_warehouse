@@ -1,0 +1,113 @@
+import hashlib
+import uuid
+from django.db import transaction, connection
+from django.shortcuts import get_object_or_404
+from django.utils import timezone
+from django_tenants.utils import get_public_schema_name
+from rest_framework.views import APIView
+from rest_framework.response import Response
+from rest_framework.permissions import IsAuthenticated, AllowAny
+from rest_framework.exceptions import AuthenticationFailed, PermissionDenied, ValidationError
+from .models import Order, ReceiptPrinter, ReceiptPrintJob
+
+
+def tenant_only():
+    if connection.schema_name == get_public_schema_name():
+        raise PermissionDenied("Tenant required.")
+
+
+def allowed_staff(request):
+    tenant_only()
+    if not (request.user.is_superuser or request.user.role in ("ADMIN", "CASHIER", "SALES")):
+        raise PermissionDenied("Receipt printing is restricted to sales staff.")
+
+
+def snapshot(order):
+    return {
+        "id": order.pk, "created_at": order.created_at.isoformat(),
+        "customer_name": order.customer_name or "Walk-in Customer", "cashier": order.cashier or "",
+        "status": order.status, "payment_method": order.payment_method,
+        "total_amount": str(order.total_amount), "payment_status": order.payment_status,
+        "amount_paid": None if order.payment_status == "UNVERIFIED" else str(order.amount_paid),
+        "balance_due": None if order.balance_due is None else str(order.balance_due),
+        "payment_due_date": str(order.payment_due_date) if order.payment_due_date else None,
+        "items": [{"name": i.variant.product.name if i.variant_id else "Unknown Product", "quantity": i.quantity,
+                   "price": str(i.price_at_sale), "total": str(i.line_total)} for i in order.items.select_related("variant__product").all()],
+    }
+
+
+def job_status(job):
+    return {"id": job.pk, "state": job.state, "detail": job.detail}
+
+
+class QueueReceipt(APIView):
+    permission_classes = [IsAuthenticated]
+    @transaction.atomic
+    def post(self, request, order_id):
+        allowed_staff(request)
+        try:
+            request_id = uuid.UUID(str(request.data.get("request_id", "")))
+        except ValueError:
+            raise ValidationError("Valid request_id required.")
+        order = get_object_or_404(Order.objects.select_for_update(), pk=order_id)
+        if order.status != "COMPLETED":
+            raise ValidationError("Only completed sales can be printed.")
+        printer = ReceiptPrinter.objects.filter(name="default", enabled=True).first()
+        if not printer:
+            return Response({"detail": "No print agent configured for this shop."}, status=503)
+        job, created = ReceiptPrintJob.objects.get_or_create(request_id=request_id, defaults={"order": order, "printer": printer, "payload": snapshot(order)})
+        if job.order_id != order.pk:
+            raise ValidationError("Request ID belongs to a different order.")
+        return Response(job_status(job), status=201 if created else 200)
+
+
+class ReceiptStatus(APIView):
+    permission_classes = [IsAuthenticated]
+    def get(self, request, job_id):
+        allowed_staff(request)
+        return Response(job_status(get_object_or_404(ReceiptPrintJob, pk=job_id)))
+
+
+class AgentBase(APIView):
+    authentication_classes = []
+    permission_classes = [AllowAny]
+    def printer(self, request):
+        tenant_only()
+        token = request.headers.get("X-Print-Token", "")
+        if not token or len(token) > 128:
+            raise AuthenticationFailed("Invalid print agent token.")
+        printer = ReceiptPrinter.objects.filter(token_hash=hashlib.sha256(token.encode()).hexdigest(), enabled=True).first()
+        if not printer:
+            raise AuthenticationFailed("Invalid print agent token.")
+        return printer
+
+
+class ClaimReceipt(AgentBase):
+    @transaction.atomic
+    def post(self, request):
+        printer = self.printer(request)
+        job = ReceiptPrintJob.objects.select_for_update(skip_locked=True).filter(printer=printer, state="PENDING").order_by("id").first()
+        if job is None:
+            return Response(status=204)
+        job.state = "PROCESSING"
+        job.claimed_at = timezone.now()
+        job.save(update_fields=["state", "claimed_at"])
+        return Response({"id": job.pk, "payload": job.payload})
+
+
+class FinishReceipt(AgentBase):
+    @transaction.atomic
+    def post(self, request, job_id):
+        printer = self.printer(request)
+        job = get_object_or_404(ReceiptPrintJob.objects.select_for_update(), pk=job_id, printer=printer)
+        state = request.data.get("state")
+        if state not in ("SENT", "FAILED", "UNKNOWN"):
+            raise ValidationError("Invalid terminal state.")
+        if job.state == state:
+            return Response(job_status(job))
+        if job.state != "PROCESSING":
+            return Response({"detail": "Job already finished."}, status=409)
+        job.state = state
+        job.detail = str(request.data.get("detail", ""))[:250]
+        job.save(update_fields=["state", "detail"])
+        return Response(job_status(job))
