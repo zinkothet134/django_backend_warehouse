@@ -49,13 +49,16 @@ class QueueReceipt(APIView):
             request_id = uuid.UUID(str(request.data.get("request_id", "")))
         except ValueError:
             raise ValidationError("Valid request_id required.")
+        language = request.data.get("language", "en")
+        if language not in ("en", "my"):
+            raise ValidationError("Unsupported receipt language.")
         order = get_object_or_404(Order.objects.select_for_update(), pk=order_id)
         if order.status != "COMPLETED":
             raise ValidationError("Only completed sales can be printed.")
         printer = ReceiptPrinter.objects.filter(name="default", enabled=True).first()
         if not printer:
             return Response({"detail": "No print agent configured for this shop."}, status=503)
-        job, created = ReceiptPrintJob.objects.get_or_create(request_id=request_id, defaults={"order": order, "printer": printer, "payload": snapshot(order)})
+        job, created = ReceiptPrintJob.objects.get_or_create(request_id=request_id, defaults={"order": order, "printer": printer, "payload": {**snapshot(order), "language": language}})
         if job.order_id != order.pk:
             raise ValidationError("Request ID belongs to a different order.")
         return Response(job_status(job), status=201 if created else 200)
