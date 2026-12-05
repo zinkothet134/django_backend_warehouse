@@ -1,7 +1,7 @@
 # inventory/views.py
 from rest_framework import viewsets
 from django.db import transaction
-from django.db.models import F
+from django.db.models import F, Case, When, Value, IntegerField
 from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -28,6 +28,14 @@ class WarehouseLocationViewSet(DynamicInventoryViewSet):
     serializer_class = WarehouseLocationSerializer
     
 
+class StableStockOrderingFilter(filters.OrderingFilter):
+    def get_ordering(self, request, queryset, view):
+        ordering = list(super().get_ordering(request, queryset, view) or [])
+        if not any(field.lstrip('-') == 'id' for field in ordering):
+            ordering.append('id')
+        return ordering
+
+
 class StockViewSet(DynamicInventoryViewSet):
     # 'select_related' fixes the "N+1 Query Problem", making your database lookups lightning fast
     queryset = Stock.objects.select_related('variant__product', 'location').all().order_by('variant__product__name','-id')
@@ -35,12 +43,19 @@ class StockViewSet(DynamicInventoryViewSet):
     pagination_class = InventoryPagination
 
     # 1. Enable the search filter
-    filter_backends = [filters.SearchFilter, DjangoFilterBackend]
+    filter_backends = [filters.SearchFilter, DjangoFilterBackend, StableStockOrderingFilter]
+    ordering_fields = ['variant__product__name', 'variant__sku', 'location__name',
+                       'quantity_on_hand', 'last_updated', 'stock_status', 'id']
+    ordering = ['variant__product__name', '-id']
     filterset_fields = ['variant', 'location']
     
     # 2. Map the relationships for the search bar
     search_fields = [
-        'variant__sku',            # Search by exact SKU
+        'variant__sku',
+        'variant__barcode',
+        'variant__product__brand__name',
+        'variant__product__category__name',
+        'variant__attribute_values__value',
         # 'variant__color' has been REMOVED because the Variant model now uses dynamic JSON 'attributes'
         'variant__product__name',  # Cross the relationships to search the parent Product name
         'location__name'           # Search by Warehouse/Store location name
@@ -50,7 +65,10 @@ class StockViewSet(DynamicInventoryViewSet):
         # 🌟 select_related keeps it fast, filter() hides the deleted items!
         return Stock.objects.select_related('variant__product', 'location').filter(
             variant__product__is_active=True
-        ).order_by('variant__product__name', '-id')
+        ).annotate(stock_status=Case(
+            When(quantity_on_hand__lte=F('low_stock_threshold'), then=Value(0)),
+            default=Value(1), output_field=IntegerField(),
+        )).order_by('variant__product__name', '-id')
 
     @transaction.atomic
     def create(self, request, *args, **kwargs):
