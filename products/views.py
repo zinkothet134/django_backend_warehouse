@@ -54,11 +54,25 @@ class BrandViewSet(DynamicPermissionViewSet):
     queryset = Brand.objects.all().order_by('name')
     serializer_class = BrandSerializer
 
+class StableProductOrdering(filters.OrderingFilter):
+    """Apply a unique tie-breaker so pagination is deterministic."""
+    def get_ordering(self, request, queryset, view):
+        ordering = list(super().get_ordering(request, queryset, view) or ['-id'])
+        if not any(field.lstrip('-') == 'id' for field in ordering):
+            ordering.append('id')
+        return ordering
+
+
 class ProductViewSet(DynamicPermissionViewSet):
     serializer_class = ProductSerializer
     pagination_class = ProductPagination
-    filter_backends = [filters.SearchFilter]
-    search_fields = ['name', 'brand__name', 'category__name']
+    filter_backends = [filters.SearchFilter, StableProductOrdering]
+    search_fields = [
+        'name', 'brand__name', 'category__name', 'variants__sku',
+        'variants__barcode', 'variants__attribute_values__value',
+    ]
+    ordering_fields = ['id', 'name', 'brand__name', 'category__name']
+    ordering = ['-id']
 
     def get_queryset(self):
         return Product.objects.filter(is_active=True).select_related(
