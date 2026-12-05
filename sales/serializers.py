@@ -114,6 +114,8 @@ class OrderSerializer(serializers.ModelSerializer):
         items_data = validated_data.pop("items")
         initial_paid = validated_data.pop("amount_paid", None)
         c_email = (validated_data.pop("customer_email", "") or "").strip()
+        if c_email.lower() == "default@gmail.com":
+            c_email = ""
         c_phone = (validated_data.pop("customer_phone", "") or "").strip()
         c_address = (validated_data.pop("customer_address", "") or "").strip()
         c_name = (validated_data.pop("customer_name", "") or "").strip()
@@ -168,6 +170,8 @@ class OrderSerializer(serializers.ModelSerializer):
             c_name = c_name or customer.name
             c_phone = c_phone or (customer.phone or "")
             c_email = c_email or (customer.email or "")
+            if c_email.strip().lower() == "default@gmail.com":
+                c_email = ""
         if due > 0 and (not c_name or not (c_email or c_phone)):
             raise serializers.ValidationError({
                 "customer_name": [
