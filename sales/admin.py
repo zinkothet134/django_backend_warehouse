@@ -34,7 +34,7 @@ class OrderAdmin(admin.ModelAdmin):
     search_fields = ("customer_name", "cashier")
     readonly_fields = (
         "customer", "customer_name", "order_type", "payment_method", "status",
-        "total_amount", "amount_paid", "payment_status", "payment_due_date",
+        "total_amount", "amount_paid", "return_allowance", "refund_paid", "payment_status", "payment_due_date",
         "payment_notes", "cashier", "created_at",
     )
     inlines = (OrderItemInline, OrderPaymentInline)
@@ -85,10 +85,25 @@ from .models import ReceiptPrintJob
 
 @admin.register(ReceiptPrintJob)
 class ReceiptPrintJobAdmin(admin.ModelAdmin):
-    list_display = ('id', 'order', 'printer', 'state', 'created_at', 'claimed_at')
-    list_filter = ('state',)
-    readonly_fields = ('order', 'printer', 'request_id', 'payload', 'state', 'detail', 'created_at', 'claimed_at')
+    list_display = ('id', 'document_kind', 'order', 'printer', 'state', 'created_at', 'claimed_at')
+    list_filter = ('state', 'document_kind')
+    readonly_fields = ('document_kind', 'order', 'printer', 'request_id', 'payload', 'state', 'detail', 'created_at', 'claimed_at')
     def has_add_permission(self, request):
+        return False
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+from .models import CustomerReturnSettlement
+
+@admin.register(CustomerReturnSettlement)
+class CustomerReturnSettlementAdmin(admin.ModelAdmin):
+    list_display = ('id', 'customer_return', 'allowance', 'debt_reduction', 'refund_amount', 'refund_method', 'created_at')
+    readonly_fields = ('customer_return', 'request_id', 'allowance', 'debt_reduction', 'refund_amount', 'refund_method', 'notes', 'approved_by', 'created_at')
+    list_filter = ('refund_method', 'created_at')
+    def has_add_permission(self, request):
+        return False
+    def has_change_permission(self, request, obj=None):
         return False
     def has_delete_permission(self, request, obj=None):
         return False

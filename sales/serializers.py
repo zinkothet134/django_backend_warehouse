@@ -76,6 +76,8 @@ class OrderSerializer(serializers.ModelSerializer):
         max_digits=10, decimal_places=2,
         min_value=Decimal("0.00"), required=False,
     )
+    adjusted_total = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+    net_paid = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
     balance_due = serializers.DecimalField(
         max_digits=10, decimal_places=2, read_only=True, allow_null=True,
     )
@@ -86,17 +88,19 @@ class OrderSerializer(serializers.ModelSerializer):
             "id", "cashier", "cashier_name", "customer", "customer_name",
             "status", "total_amount", "payment_method", "created_at",
             "items", "order_type", "customer_email", "customer_phone",
-            "customer_address", "amount_paid", "balance_due",
+            "customer_address", "amount_paid", "balance_due", "return_allowance", "refund_paid", "adjusted_total", "net_paid",
             "payment_status", "payment_due_date", "payment_notes", "payments",
         ]
         read_only_fields = [
             "cashier", "status", "total_amount", "payment_status", "balance_due",
-            "created_at", "payments",
+            "created_at", "payments", "return_allowance", "refund_paid", "adjusted_total", "net_paid",
         ]
 
     def validate_items(self, value):
         if not value:
             raise serializers.ValidationError("An order must contain at least one item.")
+        if any(not item.get("variant") for item in value):
+            raise serializers.ValidationError("Each item must identify an existing product variant.")
         variants = [item["variant"].pk for item in value]
         if len(variants) != len(set(variants)):
             raise serializers.ValidationError("Combine duplicate variants into one cart line.")
@@ -128,6 +132,8 @@ class OrderSerializer(serializers.ModelSerializer):
         total = Decimal("0.00")
         for item in sorted(items_data, key=lambda data: data["variant"].pk):
             variant = item["variant"]
+            if not variant.is_active or not variant.product.is_active:
+                raise serializers.ValidationError({"items": "Inactive product cannot be sold."})
             quantity = item["quantity"]
             list_price = (
                 variant.wholesale_price if validated_data.get("order_type") == "WHOLESALE"
@@ -144,7 +150,7 @@ class OrderSerializer(serializers.ModelSerializer):
 
             stock = (
                 Stock.objects.select_for_update()
-                .filter(variant=variant, quantity_on_hand__gte=quantity)
+                .filter(variant=variant, location__is_active=True, quantity_on_hand__gte=quantity)
                 .order_by("pk").first()
             )
             if not stock:
@@ -203,7 +209,7 @@ class OrderSerializer(serializers.ModelSerializer):
 
         for variant, stock, quantity, requested_price in prepared:
             OrderItem.objects.create(
-                order=order, variant=variant, quantity=quantity,
+                order=order, variant=variant, quantity=quantity, deducted_stock=stock,
                 price_at_sale=requested_price,
                 cost_at_sale=variant.cost_price or Decimal("0.00"),
             )

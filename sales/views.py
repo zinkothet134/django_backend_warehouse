@@ -2,7 +2,10 @@ from rest_framework import viewsets, filters, status
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied
 from django.shortcuts import get_object_or_404
-from django.db import transaction, IntegrityError
+from django.db import transaction, IntegrityError, connection
+from django_tenants.utils import get_public_schema_name
+from zoneinfo import ZoneInfo
+from .returns_analytics import extended_financials
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -15,7 +18,7 @@ from decimal import Decimal
 
 # 🌟 IMPORTANT: Adjust these imports to match your actual file structure!
 # If Customer is in a different app (like 'users.models'), import it from there.
-from .models import Order, OrderItem, Customer, OrderPayment
+from .models import Order, OrderItem, Customer, OrderPayment, ProductExchange, ProductExchangeLine
 from .serializers import (
     OrderSerializer, CustomerSerializer,
     OrderPaymentSerializer, CollectPaymentSerializer,
@@ -114,7 +117,7 @@ class OrderViewSet(viewsets.ModelViewSet):
                 )
                 order.amount_paid += data["amount"]
                 order.payment_status = (
-                    "PAID" if order.amount_paid == order.total_amount else "PARTIAL"
+                    "PAID" if order.balance_due == 0 else "PARTIAL"
                 )
                 order.save(update_fields=["amount_paid", "payment_status"])
                 return Response(
@@ -162,7 +165,7 @@ class CustomerViewSet(viewsets.ModelViewSet):
                 outstanding_balance=Coalesce(
                     Sum(
                         ExpressionWrapper(
-                            F("order__total_amount") - F("order__amount_paid"),
+                            F("order__total_amount") - F("order__return_allowance") - F("order__amount_paid") + F("order__refund_paid"),
                             output_field=DecimalField(max_digits=12, decimal_places=2),
                         ),
                         filter=Q(
@@ -252,6 +255,10 @@ class DashboardAnalyticsView(APIView):
             ),
         )
 
+        exchange_period = ProductExchange.objects.filter(created_at__date__range=(start_date, today))
+        exchange_summary = exchange_period.aggregate(exchange_count=Count("id"), exchange_additional_paid=Coalesce(Sum("additional_paid"), Decimal("0.00")))
+        exchange_issued = ProductExchangeLine.objects.filter(exchange__in=exchange_period).aggregate(exchange_replacement_cost=Coalesce(Sum(ExpressionWrapper(F("replacement_unit_cost") * F("quantity"), output_field=DecimalField(max_digits=18, decimal_places=2))), Decimal("0.00")))
+
         total_orders = completed_orders.count()
         total_revenue = summary["total_revenue"]
         total_profit = summary["total_profit"]
@@ -327,9 +334,17 @@ class DashboardAnalyticsView(APIView):
             .order_by("-total_revenue")[:8]
         )
 
+        reconciliation = None
+        user = request.user
+        if (getattr(connection, 'schema_name', None) not in (None, get_public_schema_name()) and user.is_active
+                and (user.is_superuser or getattr(user, 'role', None) == 'ADMIN')):
+            with timezone.override(ZoneInfo('Asia/Yangon')):
+                local_today = timezone.localdate()
+                reconciliation = extended_financials({'start':local_today-timedelta(days=days-1),'end':local_today})
         return Response(
             {
                 "summary": {
+                    **exchange_summary, **exchange_issued, "reconciliation": reconciliation,
                     "total_revenue": total_revenue,
                     "retail_revenue": summary["retail_revenue"],
                     "wholesale_revenue": summary["wholesale_revenue"],

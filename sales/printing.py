@@ -28,6 +28,8 @@ def snapshot(order):
         "customer_name": order.customer_name or "Walk-in Customer", "cashier": order.cashier or "",
         "status": order.status, "payment_method": order.payment_method,
         "total_amount": str(order.total_amount), "payment_status": order.payment_status,
+        "return_allowance": str(order.return_allowance), "refund_paid": str(order.refund_paid),
+        "adjusted_total": str(order.adjusted_total), "net_paid": str(order.net_paid),
         "amount_paid": None if order.payment_status == "UNVERIFIED" else str(order.amount_paid),
         "balance_due": None if order.balance_due is None else str(order.balance_due),
         "payment_due_date": str(order.payment_due_date) if order.payment_due_date else None,
@@ -58,8 +60,8 @@ class QueueReceipt(APIView):
         printer = ReceiptPrinter.objects.filter(name="default", enabled=True).first()
         if not printer:
             return Response({"detail": "No print agent configured for this shop."}, status=503)
-        job, created = ReceiptPrintJob.objects.get_or_create(request_id=request_id, defaults={"order": order, "printer": printer, "payload": {**snapshot(order), "language": language}})
-        if job.order_id != order.pk:
+        job, created = ReceiptPrintJob.objects.get_or_create(request_id=request_id, defaults={"order": order, "document_kind": "SALE_ADJUSTED" if order.return_allowance else "SALE", "printer": printer, "payload": {**snapshot(order), "language": language}})
+        if job.document_kind not in ("SALE", "SALE_ADJUSTED") or job.order_id != order.pk:
             raise ValidationError("Request ID belongs to a different order.")
         return Response(job_status(job), status=201 if created else 200)
 
@@ -68,7 +70,10 @@ class ReceiptStatus(APIView):
     permission_classes = [IsAuthenticated]
     def get(self, request, job_id):
         allowed_staff(request)
-        return Response(job_status(get_object_or_404(ReceiptPrintJob, pk=job_id)))
+        job = get_object_or_404(ReceiptPrintJob, pk=job_id)
+        if job.document_kind not in ("SALE", "SALE_ADJUSTED") and not (request.user.is_active and (request.user.is_superuser or getattr(request.user, "role", None) == "ADMIN")):
+            raise PermissionDenied("Business administrator required.")
+        return Response(job_status(job))
 
 
 class AgentBase(APIView):
@@ -89,7 +94,15 @@ class ClaimReceipt(AgentBase):
     @transaction.atomic
     def post(self, request):
         printer = self.printer(request)
-        job = ReceiptPrintJob.objects.select_for_update(skip_locked=True).filter(printer=printer, state="PENDING").order_by("id").first()
+        jobs = ReceiptPrintJob.objects.select_for_update(skip_locked=True).filter(printer=printer, state="PENDING")
+        # Old agents cannot interpret voucher payloads. Explicit capability opt-in.
+        kinds = ["SALE"]
+        if request.data.get("vouchers_v1") is True:
+            kinds.append("VOUCHER_V1")
+        if request.data.get("settlements_v1") is True:
+            kinds.append("SALE_ADJUSTED")
+        jobs = jobs.filter(document_kind__in=kinds)
+        job = jobs.order_by("id").first()
         if job is None:
             return Response(status=204)
         job.state = "PROCESSING"

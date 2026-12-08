@@ -60,18 +60,34 @@ class PurchaseOrder(models.Model):
         return sum((payment.amount for payment in self.payments.all()), ZERO)
 
     @property
+    def return_allowance(self):
+        return sum((s.allowance for s in self.claim_settlements.all()), ZERO)
+
+    @property
+    def refund_received(self):
+        return sum((s.refund for s in self.claim_settlements.all()), ZERO)
+
+    @property
+    def adjusted_total(self):
+        return self.total_amount - self.return_allowance
+
+    @property
+    def net_paid(self):
+        return self.amount_paid - self.refund_received
+
+    @property
     def balance_due(self):
         if not self.payment_tracking_verified:
             return None
-        return max(ZERO, self.total_amount - self.amount_paid)
+        return max(ZERO, self.adjusted_total - self.net_paid)
 
     @property
     def payment_status(self):
         if not self.payment_tracking_verified:
             return "UNVERIFIED"
-        if self.total_amount <= ZERO or self.amount_paid >= self.total_amount:
+        if self.balance_due == ZERO:
             return "PAID"
-        return "UNPAID" if self.amount_paid == ZERO else "PARTIAL"
+        return "UNPAID" if self.net_paid == ZERO else "PARTIAL"
 
     def __str__(self):
         return f"PO #{self.id} - {self.supplier.name} ({self.status})"
@@ -208,3 +224,72 @@ class SupplierReturnDispatch(models.Model):
 
     def __str__(self):
         return f"Dispatch #{self.pk} for return #{self.return_request_id}"
+
+
+class SupplierReplacementReceipt(models.Model):
+    """An inspected, physically received same-SKU replacement, not a new purchase."""
+    request_id = models.UUIDField(unique=True)
+    warehouse_dispatch = models.ForeignKey(
+        SupplierReturnDispatch, on_delete=models.PROTECT, null=True, blank=True,
+        related_name="replacement_receipts",
+    )
+    customer_return = models.ForeignKey(
+        "sales.CustomerReturn", on_delete=models.PROTECT, null=True, blank=True,
+        related_name="supplier_replacement_receipts",
+    )
+    variant = models.ForeignKey(ProductVariant, on_delete=models.PROTECT)
+    location = models.ForeignKey("inventory.WarehouseLocation", on_delete=models.PROTECT)
+    quantity = models.PositiveIntegerField()
+    notes = models.TextField(blank=True)
+    received_by = models.CharField(max_length=255)
+    received_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-id"]
+        constraints = [
+            models.CheckConstraint(check=models.Q(quantity__gt=0), name="purch_replacement_positive_qty"),
+            models.CheckConstraint(
+                check=(models.Q(warehouse_dispatch__isnull=False, customer_return__isnull=True) |
+                       models.Q(warehouse_dispatch__isnull=True, customer_return__isnull=False)),
+                name="purch_replacement_exactly_one_source",
+            ),
+        ]
+
+
+class SupplierClaimSettlement(models.Model):
+    """Full purchase-cost allowance for some or all outstanding dispatched pairs."""
+    purchase_order = models.ForeignKey(PurchaseOrder, on_delete=models.PROTECT, related_name='claim_settlements')
+    request_id = models.UUIDField(unique=True)
+    warehouse_dispatch = models.ForeignKey(SupplierReturnDispatch, on_delete=models.PROTECT, null=True, blank=True, related_name='claim_settlements')
+    customer_return = models.ForeignKey('sales.CustomerReturn', on_delete=models.PROTECT, null=True, blank=True, related_name='supplier_claim_settlements')
+    quantity = models.PositiveIntegerField()
+    allowance = models.DecimalField(max_digits=14, decimal_places=2)
+    credit = models.DecimalField(max_digits=14, decimal_places=2)
+    refund = models.DecimalField(max_digits=14, decimal_places=2)
+    refund_method = models.CharField(max_length=12, blank=True)
+    notes = models.TextField()
+    recorded_by = models.CharField(max_length=255)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-id']
+        constraints = [
+            models.CheckConstraint(check=models.Q(quantity__gt=0, allowance__gt=0, credit__gte=0, refund__gte=0, allowance=models.F('credit')+models.F('refund')), name='purch_claim_valid_amounts'),
+            models.CheckConstraint(check=models.Q(warehouse_dispatch__isnull=False, customer_return__isnull=True) | models.Q(warehouse_dispatch__isnull=True, customer_return__isnull=False), name='purch_claim_one_source'),
+        ]
+
+
+class PurchaseOrderReceipt(models.Model):
+    """Full physical receipt or verified historical stock reconciliation."""
+    purchase_order = models.OneToOneField(
+        PurchaseOrder, on_delete=models.PROTECT, related_name="receipt_record"
+    )
+    location = models.ForeignKey("inventory.WarehouseLocation", on_delete=models.PROTECT)
+    mode = models.CharField(max_length=20, choices=[
+        ("ADD_STOCK", "Add newly received stock"),
+        ("ALREADY_STOCKED", "Already recorded in inventory"),
+    ])
+    items_snapshot = models.JSONField(default=list)
+    notes = models.TextField(blank=True)
+    recorded_by = models.CharField(max_length=255)
+    received_at = models.DateTimeField(auto_now_add=True)

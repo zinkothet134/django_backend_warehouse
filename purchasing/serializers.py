@@ -142,7 +142,29 @@ class OpeningPaymentSerializer(serializers.Serializer):
         return value
 
 
+def purchase_action_lock(order):
+    """Conservative policy shared by the UI, updates and deletion."""
+    if order.status == "RECEIVED" or hasattr(order, "receipt_record"):
+        return "RECEIVED"
+    if order.status == "CANCELLED":
+        return "CANCELLED"
+    if not order.payment_tracking_verified:
+        return "UNVERIFIED"
+    if (order.payments.exists() or order.return_requests.exists()
+            or order.claim_settlements.exists()
+            or any(item.customer_return_dispatches.exists() for item in order.items.all())):
+        return "RELATED_RECORDS"
+    if order.status not in ("DRAFT", "ORDERED"):
+        return "UNKNOWN_STATUS"
+    return ""
+
+
 class PurchaseOrderSerializer(serializers.ModelSerializer):
+    action_lock_reason = serializers.SerializerMethodField()
+
+    def get_action_lock_reason(self, order):
+        return purchase_action_lock(order)
+
     items = PurchaseOrderItemSerializer(many=True)
     supplier_name = serializers.CharField(source="supplier.name", read_only=True)
     payments = SupplierPaymentSerializer(many=True, read_only=True)
@@ -158,6 +180,10 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
         max_digits=14, decimal_places=2, read_only=True, allow_null=True
     )
     payment_status = serializers.CharField(read_only=True)
+    return_allowance = serializers.DecimalField(max_digits=14, decimal_places=2, read_only=True)
+    refund_received = serializers.DecimalField(max_digits=14, decimal_places=2, read_only=True)
+    adjusted_total = serializers.DecimalField(max_digits=14, decimal_places=2, read_only=True)
+    net_paid = serializers.DecimalField(max_digits=14, decimal_places=2, read_only=True)
 
     # Initial payment is only accepted on CREATE, not on PATCH/PUT.
     amount_paid_now = serializers.DecimalField(
@@ -176,11 +202,17 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
             "status", "notes", "items", "payment_due_date",
             "payment_tracking_verified", "total_amount", "amount_paid",
             "balance_due", "payment_status", "payments", "return_requests",
+            "return_allowance", "refund_received", "adjusted_total", "net_paid",
+            "action_lock_reason",
             "amount_paid_now", "initial_payment_method",
         ]
         read_only_fields = ["order_date", "payment_tracking_verified"]
 
     def validate(self, attrs):
+        if attrs.get("status") == "RECEIVED" and (
+            self.instance is None or self.instance.status != "RECEIVED"
+        ):
+            raise serializers.ValidationError({"status": "Use Receive Purchase Order to confirm goods and update stock."})
         items = attrs.get("items", None)
         amount = attrs.get("amount_paid_now", ZERO)
 
@@ -210,6 +242,10 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
                 })
             if items is not None and not items:
                 raise serializers.ValidationError({"items": "At least one item is required."})
+            lock_reason = purchase_action_lock(self.instance)
+            if lock_reason and (items is not None or "supplier" in attrs
+                    or ("status" in attrs and attrs["status"] != self.instance.status)):
+                raise serializers.ValidationError({"detail": "This purchase order is protected. Only notes, expected delivery and payment due date may be edited."})
             has_financial_records = (
                 self.instance.payments.exists()
                 or self.instance.return_requests.exists()
@@ -221,7 +257,7 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
                     raise serializers.ValidationError(
                         "Received purchase orders cannot change supplier or line items."
                     )
-                if attrs.get("status") == "CANCELLED":
+                if attrs.get("status", "RECEIVED") != "RECEIVED":
                     raise serializers.ValidationError(
                         "Received orders require a dedicated return/stock-reversal workflow."
                     )
@@ -264,6 +300,10 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
 
     @transaction.atomic
     def update(self, instance, validated_data):
+        # Revalidate immutable received PO fields under the same lock as settlements.
+        instance = PurchaseOrder.objects.select_for_update().get(pk=instance.pk)
+        self.instance = instance
+        self.validate(validated_data)
         items_data = validated_data.pop("items", None)
         validated_data.pop("amount_paid_now", None)
         validated_data.pop("initial_payment_method", None)

@@ -26,7 +26,7 @@ from .serializers import (
     SupplierSerializer, PurchaseOrderSerializer, SupplierPaymentSerializer,
     SupplierReturnRequestSerializer, SupplierReturnDispatchSerializer,
     ConfirmSupplierReturnSerializer, OpeningPaymentSerializer,
-    is_business_admin,
+    is_business_admin, purchase_action_lock,
 )
 
 
@@ -57,8 +57,8 @@ class SupplierViewSet(viewsets.ModelViewSet):
 class PurchaseOrderViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated]
     queryset = (
-        PurchaseOrder.objects.select_related("supplier")
-        .prefetch_related("items__product_variant", "payments", "return_requests__purchase_order_item", "return_requests__dispatch")
+        PurchaseOrder.objects.select_related("supplier", "receipt_record")
+        .prefetch_related("items__product_variant", "items__customer_return_dispatches", "payments", "claim_settlements", "return_requests__purchase_order_item", "return_requests__dispatch")
         .all().order_by("-order_date")
     )
     serializer_class = PurchaseOrderSerializer
@@ -67,15 +67,25 @@ class PurchaseOrderViewSet(viewsets.ModelViewSet):
     filterset_fields = ["status", "supplier", "payment_tracking_verified"]
     search_fields = ["id", "supplier__name"]
 
+    def update(self, request, *args, **kwargs):
+        require_business_admin(request.user)
+        return super().update(request, *args, **kwargs)
+
+    @transaction.atomic
     def destroy(self, request, *args, **kwargs):
         require_business_admin(request.user)
-        order = self.get_object()
-        if order.status == "RECEIVED" or order.payments.exists() or order.return_requests.exists():
+        order = get_object_or_404(PurchaseOrder.objects.select_for_update(), pk=kwargs["pk"])
+        reason = purchase_action_lock(order)
+        if reason:
             return Response(
-                {"detail": "Received or financially tracked orders cannot be deleted."},
+                {"detail": "Protected purchase order cannot be deleted. Receipt or financial reversal requires a dedicated workflow.", "action_lock_reason": reason},
                 status=status.HTTP_409_CONFLICT,
             )
-        return super().destroy(request, *args, **kwargs)
+        try:
+            order.delete()
+        except ProtectedError:
+            return Response({"detail": "Related records prevent deletion."}, status=status.HTTP_409_CONFLICT)
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
     @action(detail=True, methods=["get", "post"], url_path="payments")
     def payments(self, request, pk=None):
@@ -181,6 +191,10 @@ class PurchaseOrderViewSet(viewsets.ModelViewSet):
                     purchase_order_item=item, status__in=["REQUESTED", "RETURNED"]
                 ).aggregate(total=Sum("quantity"))["total"] or 0
             )
+            from sales.models import CustomerReturn
+            already_requested += CustomerReturn.objects.filter(
+                supplier_item=item, dispatched_at__isnull=False
+            ).aggregate(total=Sum("quantity"))["total"] or 0
             if attrs["quantity"] + already_requested > item.quantity:
                 raise ValidationError({
                     "quantity": "Requested returns exceed ordered quantity."
