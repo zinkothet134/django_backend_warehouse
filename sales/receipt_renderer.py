@@ -1,0 +1,89 @@
+"""Sale receipt renderer extracted from the existing CHUE print agent.
+No token, network printer connection, or print queue side effects.
+"""
+import os
+import html
+import io
+from decimal import Decimal
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+WIDTH = 384
+MAX_HEIGHT = 20000
+
+def esc(v):
+    return html.escape(str(v if v is not None else ''))
+
+def money(v, mm=False):
+    return f'{Decimal(str(v)):,.2f}'.rstrip('0').rstrip('.') + (' ကျပ်' if mm else ' MMK')
+
+def receipt_html(p):
+    mm = p.get('language', 'my') == 'my'
+    def label(en, my):
+        return my if mm else en
+    def amount(v):
+        return esc(money(v, mm))
+    values = {
+        'CASH': 'ငွေသား', 'CARD': 'ကတ်ဖြင့်', 'BANK': 'ဘဏ်ငွေလွှဲ', 'KPAY': 'KPay', 'AYA_PAY': 'AYA Pay', 'TRANSFER': 'ဘဏ် / မိုဘိုင်းငွေလွှဲ', 'BANK_TRANSFER': 'ဘဏ်ငွေလွှဲ',
+        'MOBILE_TRANSFER': 'မိုဘိုင်းငွေလွှဲ', 'CREDIT': 'အကြွေး',
+        'PAID': 'ငွေချေပြီး', 'UNPAID': 'မချေရသေး', 'PARTIAL': 'တစ်စိတ်တစ်ပိုင်း ချေပြီး',
+        'UNVERIFIED': 'အတည်မပြုရသေး', 'Walk-in Customer': 'လမ်းကြုံဝယ်ယူသူ',
+        'Unknown Product': 'အမည်မသိပစ္စည်း',
+    }
+    def value(v):
+        return esc(values.get(v, v) if mm else {'CASH': 'Cash', 'CARD': 'Card', 'BANK': 'Bank', 'KPAY': 'KPay', 'AYA_PAY': 'AYA Pay', 'TRANSFER': 'Bank / Mobile Transfer', 'BANK_TRANSFER': 'Bank Transfer'}.get(v, v))
+    date = datetime.fromisoformat(p['created_at']).astimezone(ZoneInfo('Asia/Yangon')).strftime('%d/%m/%Y %H:%M')
+    rows = ''.join(f'<tr><td>{value(i["name"])}<br><small>{label("@", "တစ်ခုဈေး:")} {amount(i["price"])}</small></td><td>{esc(i["quantity"])}</td><td>{amount(i["total"])}</td></tr>' for i in p['items'])
+    payment = f'<div>{label("Payment status", "ငွေပေးချေမှုအခြေအနေ")}: {value(p["payment_status"])}</div>'
+    if p['payment_status'] != 'UNVERIFIED':
+        payment += f'<div>{label("Received", "လက်ခံရရှိငွေ")}: {amount(p["amount_paid"])}</div><div>{label("Balance due", "ကျန်ရှိပေးရန်ငွေ")}: {amount(p["balance_due"])}</div>'
+    if Decimal(str(p.get('return_allowance', '0'))) > 0:
+        for en, my, key in [('Return allowance','ပြန်အပ်ပစ္စည်းတန်ဖိုး','return_allowance'),('Refund paid','ပြန်အမ်းငွေ','refund_paid'),('Adjusted total','ပြင်ဆင်ပြီး စုစုပေါင်း','adjusted_total'),('Net received','အသားတင် လက်ခံငွေ','net_paid')]:
+            payment += f'<div>{label(en,my)}: {amount(p[key])}</div>'
+    if p.get('payment_due_date'):
+        payment += f'<div>{label("Payment due", "ငွေချေရမည့်ရက်")}: {esc(p["payment_due_date"])}</div>'
+    name = esc(os.environ.get('SHOP_NAME', 'ကိုသက်+မခိုင်'))
+    desc = esc(os.environ.get('SHOP_DESCRIPTION', 'ဖိနပ်လက်ကားဆိုင်'))
+    contact = esc(os.environ.get('SHOP_CONTACT', 'Viber: 09459839351 / 09256412616'))
+    address = esc(os.environ.get('SHOP_ADDRESS_MM' if mm else 'SHOP_ADDRESS', label('Pyigyidagon Tsp, 53 Street, 128X129 Street, MDY, MMR', 'ပြည်ကြီးတံခွန်မြို့နယ်၊ ၅၃ လမ်း၊ ၁၂၈ နှင့် ၁၂၉ လမ်းကြား၊ မန္တလေး။')))
+    cashier = esc(p['cashier'])
+    if mm:
+        for en, my in [('Admin','စီမံခန့်ခွဲသူ'), ('Cashier','ငွေကိုင်'), ('Sales','အရောင်းဝန်ထမ်း')]:
+            if cashier.endswith(' - ' + en):
+                cashier = cashier[:-len(en)] + my
+    return f'''<!doctype html><html lang="{label('en', 'my')}"><meta charset="utf-8"><style>
+    *{{box-sizing:border-box}}html,body{{margin:0;background:white;color:black}}body{{width:384px;padding:12px;font:20px 'Noto Sans Myanmar','Myanmar Sangam MN','Pyidaungsu',Arial,sans-serif;overflow-wrap:anywhere;line-height:1.45}}h2,p{{margin:3px 0}}header,footer{{text-align:center}}header p,small{{font-size:16px}}hr{{border:0;border-top:2px dashed black;margin:10px 0}}table{{width:100%;border-collapse:collapse;table-layout:fixed;font-size:18px}}td,th{{padding:4px 2px;vertical-align:top;text-align:left}}td:nth-child(2),th:nth-child(2){{width:13%;text-align:center}}td:last-child,th:last-child{{width:38%;text-align:right}}.total{{font-weight:bold;font-size:23px}}</style>
+    <body><header><h2>{name}</h2><p>{desc}</p><p>{address}</p><p>{contact}</p></header><hr><div>{label("Order no.", "ဘောင်ချာအမှတ်")}: REC-{int(p['id']):06d}</div><div>{label("Date", "ရက်စွဲ")}: {date}</div><div>{label("Customer", "ဝယ်ယူသူ")}: {value(p['customer_name'])}</div><div>{label("Cashier", "ငွေကိုင်")}: {cashier}</div><div>{label("Payment", "ငွေပေးချေမှု")}: {value(p['payment_method'])}</div><hr><table><thead><tr><th>{label("Item", "ပစ္စည်း")}</th><th>{label("Qty", "ခုရေ")}</th><th>{label("Total", "စုစုပေါင်း")}</th></tr></thead><tbody>{rows}</tbody></table><hr><div class="total">{label("TOTAL", "စုစုပေါင်းငွေ")}: {amount(p['total_amount'])}</div>{payment}<hr><footer>{label("Thank you for shopping with us!", "ဝယ်ယူအားပေးမှုကို ကျေးဇူးတင်ပါသည်။")}</footer></body></html>'''
+
+def render_receipt(payload, *, preview_path=None):
+    from PIL import Image
+    from playwright.sync_api import sync_playwright
+
+    if len(payload['items']) > 250:
+        raise ValueError('Receipt exceeds item limit')
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, timeout=15000)
+        try:
+            page = browser.new_page(viewport={'width': WIDTH, 'height': 800}, device_scale_factor=1)
+            page.set_default_timeout(10000)
+            page.route('**/*', lambda route: route.abort())
+            page.set_content(receipt_html(payload), wait_until='load')
+            page.evaluate('document.fonts.ready')
+            size = page.locator('body').bounding_box()
+            if not size or size['width'] != WIDTH or not 0 < size['height'] <= MAX_HEIGHT:
+                raise ValueError('Unexpected receipt dimensions')
+            img = Image.open(io.BytesIO(page.locator('body').screenshot())).convert('L')
+        finally:
+            browser.close()
+    if img.width != WIDTH or not 0 < img.height <= MAX_HEIGHT:
+        raise ValueError('Unexpected receipt dimensions')
+    if preview_path is not None:
+        img.save(preview_path)
+    img = img.point(lambda x: 255 if x < 160 else 0, mode='1')
+    output = bytearray(b'\x1b\x40\x1b\x61\x00')
+    for y in range(0, img.height, 128):
+        part = img.crop((0, y, WIDTH, min(y+128, img.height)))
+        w, h = WIDTH//8, part.height
+        output += bytes([29,118,48,0,w%256,w//256,h%256,h//256]) + part.tobytes()
+    output += b'\n\n\n\x1d\x56\x01'
+    return bytes(output)

@@ -12,6 +12,8 @@ from .vouchers import QueueVoucher
 from .printing import QueueReceipt, ReceiptStatus, ClaimReceipt, FinishReceipt
 
 from .order_actions import SalesOrderActions, DraftList, DraftDetail, DraftCheckout
+from .native_printing import NativeReceipt
+from .native_vouchers import NativeVoucher
 
 router = DefaultRouter()
 router.register(r'orders', OrderViewSet)
@@ -34,6 +36,14 @@ urlpatterns = [
     path('receipt-print/jobs/<int:job_id>/', ReceiptStatus.as_view()),
     path('receipt-print/agent/claim/', ClaimReceipt.as_view()),
     path('receipt-print/agent/<int:job_id>/finish/', FinishReceipt.as_view()),
+    path(
+    "orders/<int:order_id>/native-receipt/",
+    NativeReceipt.as_view()
+),
+path(
+    "vouchers/<str:kind>/<int:record_id>/native-print/",
+    NativeVoucher.as_view(),
+),
     path('', include(router.urls)),
     path('dashboard/analytics/', DashboardAnalyticsView.as_view(), name='dashboard-analytics'),
 ]
