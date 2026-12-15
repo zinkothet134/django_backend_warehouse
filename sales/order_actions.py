@@ -155,6 +155,7 @@ class DraftLine(serializers.Serializer):
 
 class DraftInput(serializers.Serializer):
     items=DraftLine(many=True,allow_empty=False,max_length=500)
+    customer_id=serializers.IntegerField(min_value=1,allow_null=True,default=None)
     customer_name=serializers.CharField(max_length=255,allow_blank=True,default='')
     customer_email=serializers.CharField(max_length=254,allow_blank=True,default='')
     customer_phone=serializers.CharField(max_length=20,allow_blank=True,default='')

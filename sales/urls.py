@@ -14,7 +14,7 @@ from .printing import QueueReceipt, ReceiptStatus, ClaimReceipt, FinishReceipt
 from .order_actions import SalesOrderActions, DraftList, DraftDetail, DraftCheckout
 from .native_printing import NativeReceipt
 from .native_vouchers import NativeVoucher
-
+from .printing import ReceiptBalance
 router = DefaultRouter()
 router.register(r'orders', OrderViewSet)
 router.register(r'customers', CustomerViewSet, basename='customer')
@@ -43,6 +43,10 @@ urlpatterns = [
 path(
     "vouchers/<str:kind>/<int:record_id>/native-print/",
     NativeVoucher.as_view(),
+),
+path(
+    "orders/<int:order_id>/receipt-balance/",
+    ReceiptBalance.as_view(),
 ),
     path('', include(router.urls)),
     path('dashboard/analytics/', DashboardAnalyticsView.as_view(), name='dashboard-analytics'),

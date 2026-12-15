@@ -42,6 +42,26 @@ def receipt_html(p):
             payment += f'<div>{label(en,my)}: {amount(p[key])}</div>'
     if p.get('payment_due_date'):
         payment += f'<div>{label("Payment due", "ငွေချေရမည့်ရက်")}: {esc(p["payment_due_date"])}</div>'
+    account = p.get('account_balance')
+    if account and account.get('status') != 'unlinked':
+        payment += '<hr><div><strong>' + label('Customer account (live)', 'ဖောက်သည်၏ လက်ရှိအကြွေးစာရင်း') + '</strong></div>'
+        for en, my, key in [('Previous orders due', 'ယခင်အကြွေးကျန်ငွေ', 'previous_due'),
+                            ('This order due', 'ယခုဘောင်ချာကျန်ငွေ', 'current_due'),
+                            ('Later orders due', 'နောက်ပိုင်းအရောင်းကျန်ငွေ', 'newer_due')]:
+            v = account.get(key)
+            if key == 'newer_due' and (v is None or Decimal(str(v)) == 0):
+                continue
+            payment += f'<div>{label(en,my)}: {amount(v) if v is not None else label("Unverified", "အတည်မပြုရသေး")}</div>'
+        if account.get('total_due') is not None:
+            payment += f'<div class="total">{label("TOTAL OUTSTANDING", "စုစုပေါင်း ပေးရန်ကျန်ငွေ")}:<br>{amount(account["total_due"])}</div>'
+        else:
+            payment += f'<div class="total">{label("Known linked balance only", "အတည်ပြုပြီး ချိတ်ဆက်ထားသော ကျန်ငွေ")}:<br>{amount(account["known_due"])}</div>'
+            payment += f'<div>{label("Account total not confirmed; review unverified orders or duplicate customer profiles.", "စုစုပေါင်း မအတည်ပြုရသေးပါ။ အကြွေးမှတ်တမ်းနှင့် ဖောက်သည်စာရင်း ပြန်စစ်ပါ။")}</div>'
+        if account.get('as_of'):
+            account_date = datetime.fromisoformat(account['as_of']).astimezone(ZoneInfo('Asia/Yangon')).strftime('%d/%m/%Y %H:%M')
+            payment += f'<small>{label("Balance as of", "ကျန်ငွေစာရင်း အချိန်")}: {esc(account_date)}</small>'
+    elif account and p.get('customer_name') not in ('', 'Walk-in Customer', None):
+        payment += f'<div>{label("Customer account not linked; total outstanding unavailable.", "ဖောက်သည်အကောင့် မချိတ်ထားသဖြင့် စုစုပေါင်းကျန်ငွေ မသိရပါ။")}</div>'
     name = esc(os.environ.get('SHOP_NAME', 'ကိုသက်+မခိုင်'))
     desc = esc(os.environ.get('SHOP_DESCRIPTION', 'ဖိနပ်လက်ကားဆိုင်'))
     contact = esc(os.environ.get('SHOP_CONTACT', 'Viber: 09459839351 / 09256412616'))

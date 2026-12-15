@@ -1,4 +1,5 @@
 from decimal import Decimal
+from django.db.models import Q
 
 from django.db import transaction
 from rest_framework import serializers
@@ -173,10 +174,12 @@ class OrderSerializer(serializers.ModelSerializer):
         due = total - paid
 
         if customer:
-            c_name = c_name or customer.name
-            c_phone = c_phone or (customer.phone or "")
-            c_email = c_email or (customer.email or "")
-            if c_email.strip().lower() == "default@gmail.com":
+            if c_name and c_name != customer.name.strip():
+                raise serializers.ValidationError({"customer_name": "Selected customer name does not match. Select the customer again."})
+            c_name = customer.name
+            c_phone = (customer.phone or "").strip()
+            c_email = (customer.email or "").strip()
+            if c_email.lower() == "default@gmail.com":
                 c_email = ""
         if due > 0 and (not c_name or not (c_email or c_phone)):
             raise serializers.ValidationError({
@@ -186,9 +189,21 @@ class OrderSerializer(serializers.ModelSerializer):
             })
 
         if not customer and c_name:
+            contacts = Q()
+            if c_phone:
+                contacts |= Q(phone=c_phone)
             if c_email:
-                customer = Customer.objects.filter(email=c_email).first()
-            if not customer:
+                contacts |= Q(email__iexact=c_email)
+            matches = list(Customer.objects.filter(contacts).order_by("pk")[:2]) if contacts else []
+            if matches:
+                candidate = matches[0]
+                if (len(matches) != 1 or candidate.name.strip().casefold() != c_name.casefold()
+                        or (c_phone and c_phone != (candidate.phone or "").strip())
+                        or (c_email and c_email.casefold() != (candidate.email or "").strip().casefold())):
+                    raise serializers.ValidationError({"customer": "Existing or ambiguous contact. Select the correct customer account before checkout."})
+                customer = candidate
+                c_name = customer.name
+            else:
                 customer = Customer.objects.create(
                     name=c_name, email=c_email or None,
                     phone=c_phone or None, address=c_address or None,

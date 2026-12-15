@@ -9,6 +9,7 @@ from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.exceptions import AuthenticationFailed, PermissionDenied, ValidationError
 from .models import Order, ReceiptPrinter, ReceiptPrintJob
+from .customer_balance import customer_balance
 
 
 def tenant_only():
@@ -25,6 +26,7 @@ def allowed_staff(request):
 def snapshot(order):
     return {
         "id": order.pk, "created_at": order.created_at.isoformat(),
+        "account_balance": customer_balance(order),
         "customer_name": order.customer_name or "Walk-in Customer", "cashier": order.cashier or "",
         "status": order.status, "payment_method": order.payment_method,
         "total_amount": str(order.total_amount), "payment_status": order.payment_status,
@@ -64,6 +66,22 @@ class QueueReceipt(APIView):
         if job.document_kind not in ("SALE", "SALE_ADJUSTED") or job.order_id != order.pk:
             raise ValidationError("Request ID belongs to a different order.")
         return Response(job_status(job), status=201 if created else 200)
+
+
+class ReceiptBalance(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, order_id):
+        allowed_staff(request)
+        if not request.user.is_active:
+            raise PermissionDenied("Active sales staff required.")
+        order = get_object_or_404(Order, pk=order_id, status="COMPLETED")
+        data = snapshot(order)
+        fields = ("id", "payment_status", "amount_paid", "balance_due", "return_allowance",
+                  "refund_paid", "adjusted_total", "net_paid", "payment_due_date", "account_balance")
+        response = Response({key: data[key] for key in fields})
+        response["Cache-Control"] = "no-store"
+        return response
 
 
 class ReceiptStatus(APIView):
