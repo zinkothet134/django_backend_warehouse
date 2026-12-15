@@ -7,6 +7,7 @@ from rest_framework.exceptions import PermissionDenied
 
 from inventory.models import Stock
 from .models import Customer, Order, OrderItem, OrderPayment
+from .debt_checkout import lock_debt_account, validated_plan, settle_old_debts
 
 
 def can_override_unit_price(user):
@@ -68,6 +69,8 @@ class CollectPaymentSerializer(serializers.Serializer):
 
 class OrderSerializer(serializers.ModelSerializer):
     items = OrderItemSerializer(many=True)
+    apply_excess_to_debt = serializers.BooleanField(write_only=True, required=False, default=False)
+    debt_checkout_reference = serializers.UUIDField(write_only=True, required=False)
     payments = OrderPaymentSerializer(many=True, read_only=True)
     cashier_name = serializers.CharField(source="cashier", read_only=True)
     customer_email = serializers.EmailField(write_only=True, required=False, allow_blank=True)
@@ -91,6 +94,7 @@ class OrderSerializer(serializers.ModelSerializer):
             "items", "order_type", "customer_email", "customer_phone",
             "customer_address", "amount_paid", "balance_due", "return_allowance", "refund_paid", "adjusted_total", "net_paid",
             "payment_status", "payment_due_date", "payment_notes", "payments",
+            "apply_excess_to_debt", "debt_checkout_reference",
         ]
         read_only_fields = [
             "cashier", "status", "total_amount", "payment_status", "balance_due",
@@ -118,6 +122,8 @@ class OrderSerializer(serializers.ModelSerializer):
     def create(self, validated_data):
         items_data = validated_data.pop("items")
         initial_paid = validated_data.pop("amount_paid", None)
+        apply_excess = validated_data.pop("apply_excess_to_debt", False)
+        debt_reference = validated_data.pop("debt_checkout_reference", None)
         c_email = (validated_data.pop("customer_email", "") or "").strip()
         if c_email.lower() == "default@gmail.com":
             c_email = ""
@@ -126,6 +132,11 @@ class OrderSerializer(serializers.ModelSerializer):
         c_name = (validated_data.pop("customer_name", "") or "").strip()
         customer = validated_data.pop("customer", None)
         request = self.context.get("request")
+        old_orders = []
+        if apply_excess:
+            customer, old_orders = lock_debt_account(customer, request, debt_reference)
+        elif debt_reference is not None:
+            raise serializers.ValidationError({"amount_paid": "Debt payment option must be selected."})
 
         # Validate negotiated prices and available stock before writing an order.
         # These rows are locked to avoid stock races between simultaneous cashiers.
@@ -166,11 +177,15 @@ class OrderSerializer(serializers.ModelSerializer):
         if total <= 0 or total > Decimal("99999999.99"):
             raise serializers.ValidationError({"items": "Order total is outside supported limits."})
 
-        paid = total if initial_paid is None else initial_paid
-        if paid > total:
-            raise serializers.ValidationError({
-                "amount_paid": ["Amount paid cannot exceed the final order total."]
-            })
+        received = total if initial_paid is None else initial_paid
+        debt_plan = []
+        if received > total:
+            if not apply_excess:
+                raise serializers.ValidationError({"amount_paid": "Select payment of earlier debts to receive more than the sale total."})
+            debt_plan = validated_plan(received - total, old_orders)
+        elif apply_excess:
+            raise serializers.ValidationError({"amount_paid": "No excess remains to pay old debts. Review the current sale total."})
+        paid = min(received, total)
         due = total - paid
 
         if customer:
@@ -239,6 +254,8 @@ class OrderSerializer(serializers.ModelSerializer):
                 received_by=str(request.user) if request else (order.cashier or ""),
                 source="CHECKOUT",
             )
+        settle_old_debts(order, debt_plan, debt_reference,
+                         str(request.user) if request else (order.cashier or ""), payment_notes)
         return order
 
 

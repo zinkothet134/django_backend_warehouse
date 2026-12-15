@@ -10,6 +10,7 @@ from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.exceptions import AuthenticationFailed, PermissionDenied, ValidationError
 from .models import Order, ReceiptPrinter, ReceiptPrintJob
 from .customer_balance import customer_balance
+from .debt_checkout import receipt_debt_payment
 
 
 def tenant_only():
@@ -37,6 +38,7 @@ def snapshot(order, *, include_customer_balance=True):
         "customer_address": (customer.address or "") if customer else "",
         "include_customer_balance": include_customer_balance,
         "id": order.pk, "created_at": order.created_at.isoformat(),
+        "debt_payment": receipt_debt_payment(order),
         "account_balance": customer_balance(order) if include_customer_balance else None,
         "customer_name": order.customer_name or "Walk-in Customer", "cashier": order.cashier or "",
         "status": order.status, "payment_method": order.payment_method,
@@ -89,7 +91,7 @@ class ReceiptBalance(APIView):
             raise PermissionDenied("Active sales staff required.")
         order = get_object_or_404(Order, pk=order_id, status="COMPLETED")
         data = snapshot(order)
-        fields = ("id", "payment_status", "amount_paid", "balance_due", "return_allowance",
+        fields = ("id", "debt_payment", "payment_status", "amount_paid", "balance_due", "return_allowance",
                   "refund_paid", "adjusted_total", "net_paid", "payment_due_date", "account_balance", "customer_phone", "customer_address")
         response = Response({key: data[key] for key in fields})
         response["Cache-Control"] = "no-store"

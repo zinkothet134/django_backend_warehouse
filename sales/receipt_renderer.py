@@ -36,12 +36,21 @@ def receipt_html(p):
     rows = ''.join(f'<tr><td>{value(i["name"])}<br><small>{label("@", "တစ်ခုဈေး:")} {amount(i["price"])}</small></td><td>{esc(i["quantity"])}</td><td>{amount(i["total"])}</td></tr>' for i in p['items'])
     payment = f'<div>{label("Payment status", "ငွေပေးချေမှုအခြေအနေ")}: {value(p["payment_status"])}</div>'
     if p['payment_status'] != 'UNVERIFIED':
-        payment += f'<div>{label("Received", "လက်ခံရရှိငွေ")}: {amount(p["amount_paid"])}</div><div>{label("Balance due", "ကျန်ရှိပေးရန်ငွေ")}: {amount(p["balance_due"])}</div>'
+        payment += f'<div>{label("Paid for this sale", "ယခုအရောင်းအတွက် ပေးငွေ") if p.get("debt_payment") else label("Received", "လက်ခံရရှိငွေ")}: {amount(p["amount_paid"])}</div><div>{label("Balance due", "ကျန်ရှိပေးရန်ငွေ")}: {amount(p["balance_due"])}</div>'
     if Decimal(str(p.get('return_allowance', '0'))) > 0:
         for en, my, key in [('Return allowance','ပြန်အပ်ပစ္စည်းတန်ဖိုး','return_allowance'),('Refund paid','ပြန်အမ်းငွေ','refund_paid'),('Adjusted total','ပြင်ဆင်ပြီး စုစုပေါင်း','adjusted_total'),('Net received','အသားတင် လက်ခံငွေ','net_paid')]:
             payment += f'<div>{label(en,my)}: {amount(p[key])}</div>'
     if p.get('payment_due_date'):
         payment += f'<div>{label("Payment due", "ငွေချေရမည့်ရက်")}: {esc(p["payment_due_date"])}</div>'
+    debt_payment = p.get('debt_payment')
+    if debt_payment and Decimal(str(debt_payment.get('old_debt_paid', 0))) > 0:
+        payment += '<hr><div><strong>' + label('Checkout payment breakdown', 'ယခုလက်ခံငွေ ခွဲဝေစာရင်း') + '</strong></div>'
+        for en, my, key in [('Total received at checkout', 'ယခု စုစုပေါင်းလက်ခံငွေ', 'received'),
+                            ('Paid for this sale', 'ယခုအရောင်းအတွက် ပေးငွေ', 'sale_paid'),
+                            ('Paid towards previous debts', 'ယခင်အကြွေး ဆပ်ငွေ', 'old_debt_paid')]:
+            payment += f'<div>{label(en,my)}: {amount(debt_payment[key])}</div>'
+        for row in debt_payment.get('allocations', []):
+            payment += f'<small>#{esc(row["order_id"])}: {amount(row["amount"])}</small><br>'
     account = p.get('account_balance') if p.get('include_customer_balance', True) is True else None
     if account and account.get('status') != 'unlinked':
         payment += '<hr><div><strong>' + label('Customer account (live)', 'ဖောက်သည်၏ အကြွေးစာရင်း') + '</strong></div>'

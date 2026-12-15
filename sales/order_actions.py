@@ -71,6 +71,8 @@ def restoration(order, lock=False):
 
 
 def blockers(order):
+    if order.action_audit.filter(action__in=['DEBT_PAY', 'DEBT_IN']).exists():
+        raise ValidationError('Linked debt payments require financial reconciliation before voiding.')
     if order.status != 'COMPLETED':
         raise ValidationError('Only completed sales may be voided.')
     if order.payment_status == 'UNVERIFIED':
