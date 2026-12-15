@@ -44,9 +44,9 @@ def receipt_html(p):
         payment += f'<div>{label("Payment due", "ငွေချေရမည့်ရက်")}: {esc(p["payment_due_date"])}</div>'
     account = p.get('account_balance')
     if account and account.get('status') != 'unlinked':
-        payment += '<hr><div><strong>' + label('Customer account (live)', 'ဖောက်သည်၏ လက်ရှိအကြွေးစာရင်း') + '</strong></div>'
+        payment += '<hr><div><strong>' + label('Customer account (live)', 'ဖောက်သည်၏ အကြွေးစာရင်း') + '</strong></div>'
         for en, my, key in [('Previous orders due', 'ယခင်အကြွေးကျန်ငွေ', 'previous_due'),
-                            ('This order due', 'ယခုဘောင်ချာကျန်ငွေ', 'current_due'),
+                            ('This order due', 'ယခုအရောင်းကျန်ငွေ', 'current_due'),
                             ('Later orders due', 'နောက်ပိုင်းအရောင်းကျန်ငွေ', 'newer_due')]:
             v = account.get(key)
             if key == 'newer_due' and (v is None or Decimal(str(v)) == 0):
@@ -55,8 +55,8 @@ def receipt_html(p):
         if account.get('total_due') is not None:
             payment += f'<div class="total">{label("TOTAL OUTSTANDING", "စုစုပေါင်း ပေးရန်ကျန်ငွေ")}:<br>{amount(account["total_due"])}</div>'
         else:
-            payment += f'<div class="total">{label("Known linked balance only", "အတည်ပြုပြီး ချိတ်ဆက်ထားသော ကျန်ငွေ")}:<br>{amount(account["known_due"])}</div>'
-            payment += f'<div>{label("Account total not confirmed; review unverified orders or duplicate customer profiles.", "စုစုပေါင်း မအတည်ပြုရသေးပါ။ အကြွေးမှတ်တမ်းနှင့် ဖောက်သည်စာရင်း ပြန်စစ်ပါ။")}</div>'
+            payment += f'<div class="total">{label("Known linked balance only", "စာရင်းအရ ပေးရန်ကျန်ငွေ")}:<br>{amount(account["known_due"])}</div>'
+            payment += f'<div>{label("Account total not confirmed; review unverified orders or duplicate customer profiles.", "မှတ်ချက် - အကြွေးစာရင်း ပြန်လည်စစ်ဆေးရန် ရှိပါသည်။")}</div>'
         if account.get('as_of'):
             account_date = datetime.fromisoformat(account['as_of']).astimezone(ZoneInfo('Asia/Yangon')).strftime('%d/%m/%Y %H:%M')
             payment += f'<small>{label("Balance as of", "ကျန်ငွေစာရင်း အချိန်")}: {esc(account_date)}</small>'
