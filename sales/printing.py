@@ -23,10 +23,21 @@ def allowed_staff(request):
         raise PermissionDenied("Receipt printing is restricted to sales staff.")
 
 
-def snapshot(order):
+def receipt_balance_option(request):
+    value = request.data.get("include_customer_balance", False)
+    if type(value) is not bool:
+        raise ValidationError("include_customer_balance must be a JSON boolean.")
+    return value
+
+
+def snapshot(order, *, include_customer_balance=True):
+    customer = order.customer if order.customer_id else None
     return {
+        "customer_phone": (customer.phone or "") if customer else "",
+        "customer_address": (customer.address or "") if customer else "",
+        "include_customer_balance": include_customer_balance,
         "id": order.pk, "created_at": order.created_at.isoformat(),
-        "account_balance": customer_balance(order),
+        "account_balance": customer_balance(order) if include_customer_balance else None,
         "customer_name": order.customer_name or "Walk-in Customer", "cashier": order.cashier or "",
         "status": order.status, "payment_method": order.payment_method,
         "total_amount": str(order.total_amount), "payment_status": order.payment_status,
@@ -59,10 +70,11 @@ class QueueReceipt(APIView):
         order = get_object_or_404(Order.objects.select_for_update(), pk=order_id)
         if order.status != "COMPLETED":
             raise ValidationError("Only completed sales can be printed.")
+        include_customer_balance = receipt_balance_option(request)
         printer = ReceiptPrinter.objects.filter(name="default", enabled=True).first()
         if not printer:
             return Response({"detail": "No print agent configured for this shop."}, status=503)
-        job, created = ReceiptPrintJob.objects.get_or_create(request_id=request_id, defaults={"order": order, "document_kind": "SALE_ADJUSTED" if order.return_allowance else "SALE", "printer": printer, "payload": {**snapshot(order), "language": language}})
+        job, created = ReceiptPrintJob.objects.get_or_create(request_id=request_id, defaults={"order": order, "document_kind": "SALE_ADJUSTED" if order.return_allowance else "SALE", "printer": printer, "payload": {**snapshot(order, include_customer_balance=include_customer_balance), "language": language}})
         if job.document_kind not in ("SALE", "SALE_ADJUSTED") or job.order_id != order.pk:
             raise ValidationError("Request ID belongs to a different order.")
         return Response(job_status(job), status=201 if created else 200)
@@ -78,7 +90,7 @@ class ReceiptBalance(APIView):
         order = get_object_or_404(Order, pk=order_id, status="COMPLETED")
         data = snapshot(order)
         fields = ("id", "payment_status", "amount_paid", "balance_due", "return_allowance",
-                  "refund_paid", "adjusted_total", "net_paid", "payment_due_date", "account_balance")
+                  "refund_paid", "adjusted_total", "net_paid", "payment_due_date", "account_balance", "customer_phone", "customer_address")
         response = Response({key: data[key] for key in fields})
         response["Cache-Control"] = "no-store"
         return response

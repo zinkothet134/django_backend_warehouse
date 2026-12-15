@@ -42,7 +42,7 @@ def receipt_html(p):
             payment += f'<div>{label(en,my)}: {amount(p[key])}</div>'
     if p.get('payment_due_date'):
         payment += f'<div>{label("Payment due", "ငွေချေရမည့်ရက်")}: {esc(p["payment_due_date"])}</div>'
-    account = p.get('account_balance')
+    account = p.get('account_balance') if p.get('include_customer_balance', True) is True else None
     if account and account.get('status') != 'unlinked':
         payment += '<hr><div><strong>' + label('Customer account (live)', 'ဖောက်သည်၏ အကြွေးစာရင်း') + '</strong></div>'
         for en, my, key in [('Previous orders due', 'ယခင်အကြွေးကျန်ငွေ', 'previous_due'),
@@ -60,20 +60,17 @@ def receipt_html(p):
         if account.get('as_of'):
             account_date = datetime.fromisoformat(account['as_of']).astimezone(ZoneInfo('Asia/Yangon')).strftime('%d/%m/%Y %H:%M')
             payment += f'<small>{label("Balance as of", "ကျန်ငွေစာရင်း အချိန်")}: {esc(account_date)}</small>'
-    elif account and p.get('customer_name') not in ('', 'Walk-in Customer', None):
+    elif account:
         payment += f'<div>{label("Customer account not linked; total outstanding unavailable.", "ဖောက်သည်အကောင့် မချိတ်ထားသဖြင့် စုစုပေါင်းကျန်ငွေ မသိရပါ။")}</div>'
     name = esc(os.environ.get('SHOP_NAME', 'ကိုသက်+မခိုင်'))
     desc = esc(os.environ.get('SHOP_DESCRIPTION', 'ဖိနပ်လက်ကားဆိုင်'))
     contact = esc(os.environ.get('SHOP_CONTACT', 'Viber: 09459839351 / 09256412616'))
     address = esc(os.environ.get('SHOP_ADDRESS_MM' if mm else 'SHOP_ADDRESS', label('Pyigyidagon Tsp, 53 Street, 128X129 Street, MDY, MMR', 'ပြည်ကြီးတံခွန်မြို့နယ်၊ ၅၃ လမ်း၊ ၁၂၈ နှင့် ၁၂၉ လမ်းကြား၊ မန္တလေး။')))
-    cashier = esc(p['cashier'])
-    if mm:
-        for en, my in [('Admin','စီမံခန့်ခွဲသူ'), ('Cashier','ငွေကိုင်'), ('Sales','အရောင်းဝန်ထမ်း')]:
-            if cashier.endswith(' - ' + en):
-                cashier = cashier[:-len(en)] + my
+    customer_phone = esc(p.get('customer_phone') or '—')
+    customer_address = esc(p.get('customer_address') or '—')
     return f'''<!doctype html><html lang="{label('en', 'my')}"><meta charset="utf-8"><style>
     *{{box-sizing:border-box}}html,body{{margin:0;background:white;color:black}}body{{width:384px;padding:12px;font:20px 'Noto Sans Myanmar','Myanmar Sangam MN','Pyidaungsu',Arial,sans-serif;overflow-wrap:anywhere;line-height:1.45}}h2,p{{margin:3px 0}}header,footer{{text-align:center}}header p,small{{font-size:16px}}hr{{border:0;border-top:2px dashed black;margin:10px 0}}table{{width:100%;border-collapse:collapse;table-layout:fixed;font-size:18px}}td,th{{padding:4px 2px;vertical-align:top;text-align:left}}td:nth-child(2),th:nth-child(2){{width:13%;text-align:center}}td:last-child,th:last-child{{width:38%;text-align:right}}.total{{font-weight:bold;font-size:23px}}</style>
-    <body><header><h2>{name}</h2><p>{desc}</p><p>{address}</p><p>{contact}</p></header><hr><div>{label("Order no.", "ဘောင်ချာအမှတ်")}: REC-{int(p['id']):06d}</div><div>{label("Date", "ရက်စွဲ")}: {date}</div><div>{label("Customer", "ဝယ်ယူသူ")}: {value(p['customer_name'])}</div><div>{label("Cashier", "ငွေကိုင်")}: {cashier}</div><div>{label("Payment", "ငွေပေးချေမှု")}: {value(p['payment_method'])}</div><hr><table><thead><tr><th>{label("Item", "ပစ္စည်း")}</th><th>{label("Qty", "ခုရေ")}</th><th>{label("Total", "စုစုပေါင်း")}</th></tr></thead><tbody>{rows}</tbody></table><hr><div class="total">{label("TOTAL", "စုစုပေါင်းငွေ")}: {amount(p['total_amount'])}</div>{payment}<hr><footer>{label("Thank you for shopping with us!", "ဝယ်ယူအားပေးမှုကို ကျေးဇူးတင်ပါသည်။")}</footer></body></html>'''
+    <body><header><h2>{name}</h2><p>{desc}</p><p>{address}</p><p>{contact}</p></header><hr><div>{label("Order no.", "ဘောင်ချာအမှတ်")}: REC-{int(p['id']):06d}</div><div>{label("Date", "ရက်စွဲ")}: {date}</div><div>{label("Customer", "ဝယ်ယူသူ")}: {value(p['customer_name'])}</div><div>{label("Phone", "ဖုန်းနံပါတ်")}: {customer_phone}</div><div>{label("Address", "လိပ်စာ")}: {customer_address}</div><div>{label("Payment", "ငွေပေးချေမှု")}: {value(p['payment_method'])}</div><hr><table><thead><tr><th>{label("Item", "ပစ္စည်း")}</th><th>{label("Qty", "ခုရေ")}</th><th>{label("Total", "စုစုပေါင်း")}</th></tr></thead><tbody>{rows}</tbody></table><hr><div class="total">{label("TOTAL", "စုစုပေါင်းငွေ")}: {amount(p['total_amount'])}</div>{payment}<hr><footer>{label("Thank you for shopping with us!", "ဝယ်ယူအားပေးမှုကို ကျေးဇူးတင်ပါသည်။")}</footer></body></html>'''
 
 def render_receipt(payload, *, preview_path=None):
     from PIL import Image

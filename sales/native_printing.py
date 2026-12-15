@@ -9,7 +9,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 from .models import Order
-from .printing import allowed_staff, snapshot
+from .printing import allowed_staff, snapshot, receipt_balance_option
 from .receipt_renderer import render_receipt
 
 logger = logging.getLogger(__name__)
@@ -33,8 +33,9 @@ class NativeReceipt(APIView):
         order = get_object_or_404(Order, pk=order_id)
         if order.status != 'COMPLETED':
             raise ValidationError('Only completed sales can be printed.')
+        include_customer_balance = receipt_balance_option(request)
         try:
-            data = render_receipt({**snapshot(order), 'language': language})
+            data = render_receipt({**snapshot(order, include_customer_balance=include_customer_balance), 'language': language})
         except Exception:
             logger.exception('Native receipt rendering failed')
             return Response({'detail': 'Receipt rendering failed. No print job was queued.'}, status=503)
