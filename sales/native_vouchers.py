@@ -27,14 +27,17 @@ class NativeVoucher(APIView):
         s.is_valid(raise_exception=True)
         d = s.validated_data
         order_id, doc = build_snapshot(kind, record_id)
+        width = request.data.get("width", 384)
+        if type(width) is not int or width not in (384, 576):
+            raise ValidationError("Unsupported receipt width.")
         try:
-            data = render_voucher({**doc, 'language': d['language']})
+            data = render_voucher({**doc, 'language': d['language']}, width=width)
         except Exception:
             logger.exception('Native voucher rendering failed')
             return Response({'detail': 'Voucher rendering failed. No print job was queued.'}, status=503)
         response = Response({'voucher_kind': kind, 'record_id': record_id, 'order_id': order_id,
                              'language': d['language'], 'request_id': str(d['request_id']),
-                             'format': 'escpos-base64', 'width': 384,
+                             'format': 'escpos-base64', 'width': width,
                              'data': base64.b64encode(data).decode('ascii')})
         response['Cache-Control'] = 'no-store'
         return response

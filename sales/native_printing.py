@@ -34,11 +34,14 @@ class NativeReceipt(APIView):
         if order.status != 'COMPLETED':
             raise ValidationError('Only completed sales can be printed.')
         include_customer_balance = receipt_balance_option(request)
+        width = request.data.get("width", 384)
+        if type(width) is not int or width not in (384, 576):
+            raise ValidationError("Unsupported receipt width.")
         try:
-            data = render_receipt({**snapshot(order, include_customer_balance=include_customer_balance), 'language': language})
+            data = render_receipt({**snapshot(order, include_customer_balance=include_customer_balance), 'language': language}, width=width)
         except Exception:
             logger.exception('Native receipt rendering failed')
             return Response({'detail': 'Receipt rendering failed. No print job was queued.'}, status=503)
-        response = Response({'order_id': order.pk, 'request_id': request_id, 'format': 'escpos-base64', 'width': 384, 'data': base64.b64encode(data).decode('ascii')})
+        response = Response({'order_id': order.pk, 'request_id': request_id, 'format': 'escpos-base64', 'width': width, 'data': base64.b64encode(data).decode('ascii')})
         response['Cache-Control'] = 'no-store'
         return response
