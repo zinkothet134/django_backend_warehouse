@@ -31,9 +31,13 @@ def receipt_balance_option(request):
     return value
 
 
+from customers.branding import current_branding
+
+
 def snapshot(order, *, include_customer_balance=True):
     customer = order.customer if order.customer_id else None
     return {
+        "business": current_branding(),
         "customer_phone": (customer.phone or "") if customer else "",
         "customer_address": (customer.address or "") if customer else "",
         "include_customer_balance": include_customer_balance,

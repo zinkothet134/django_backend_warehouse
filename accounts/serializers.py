@@ -182,6 +182,9 @@ class PasswordResetConfirmSerializer(serializers.Serializer):
         except Exception:
             raise AuthenticationFailed('User not found', 401)
 
+from .tenant_authentication import bind_token
+
+
 class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
     @classmethod
     def get_token(cls, user):
@@ -191,4 +194,4 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
         token['username'] = user.username
         token['role'] = user.role
         token['email'] = user.email # Uncomment if you want email too!
-        return token
+        return bind_token(token)

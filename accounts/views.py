@@ -27,14 +27,17 @@ from django.core.cache import cache
 
 User = get_user_model()
 
+from .tenant_security import IsBusinessAdmin, SelfServiceResetDisabled
+
+
 class RegisterView(generics.CreateAPIView):
     queryset = User.objects.all()
-    permission_classes = (AllowAny,) # Anyone can access this endpoint to register
+    permission_classes = [IsAuthenticated, IsBusinessAdmin]
     serializer_class =UserRegistrationSerializer
 
 class PasswordResetRequestView(generics.GenericAPIView):
     serializer_class = PasswordResetRequestSerializer
-    permission_classes = (AllowAny,)
+    permission_classes = (SelfServiceResetDisabled,)
 
     def post(self, request):
         serializer = self.serializer_class(data=request.data)
@@ -78,7 +81,7 @@ class PasswordResetRequestView(generics.GenericAPIView):
     
 class PasswordResetConfirmView(generics.GenericAPIView):
     serializer_class = PasswordResetConfirmSerializer
-    permission_classes = (AllowAny,)
+    permission_classes = (SelfServiceResetDisabled,)
 
     def post(self, request):
         serializer = self.serializer_class(data=request.data)
@@ -100,7 +103,7 @@ class CurrentUserView(APIView):
 class StaffViewSet(viewsets.ModelViewSet):
     queryset = User.objects.all().order_by('-date_joined')
     serializer_class = StaffManagementSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsBusinessAdmin]
 
     # Optional but recommended: Extra backend security to ensure 
     # ONLY Admins can add, edit, or delete staff.

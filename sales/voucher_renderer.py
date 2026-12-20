@@ -7,6 +7,7 @@ from .receipt_renderer import WIDTH, MAX_HEIGHT, esc, money
 
 def voucher_html(p, *, width=WIDTH):
     """Render structured server-authored data as escaped HTML, never raw user HTML."""
+    # CHUE_BUSINESS_BRANDING_V1
     mm = p['language'] == 'my'
     def label(en, my):
         return my if mm else en
@@ -40,9 +41,9 @@ def voucher_html(p, *, width=WIDTH):
     amounts=''.join(f'<div class="amount">{esc(a["my" if mm else "en"])}: {esc(money(a["value"],mm))}</div>' for a in p['amounts'])
     if p.get('payment_method'): amounts+=f'<div>{label("Payment method","ငွေပေးချေမှုနည်းလမ်း")}: {trans(p["payment_method"])}</div>'
     notes=heading('Notes','မှတ်ချက်',p['notes']) if p.get('notes') else ''
-    name=esc(os.environ.get('SHOP_NAME','ကိုသက်+မခိုင်')); desc=esc(os.environ.get('SHOP_DESCRIPTION','ဖိနပ်လက်ကားဆိုင်'))
-    contact=esc(os.environ.get('SHOP_CONTACT','Viber: 09459839351 / 09256412616'))
-    address=esc(os.environ.get('SHOP_ADDRESS_MM' if mm else 'SHOP_ADDRESS',label('Pyigyidagon Tsp, 53 Street, 128X129 Street, MDY, MMR','ပြည်ကြီးတံခွန်မြို့နယ်၊ ၅၃ လမ်း၊ ၁၂၈ နှင့် ၁၂၉ လမ်းကြား၊ မန္တလေး။')))
+    name=esc((p["business"].get("name", "") if "business" in p else os.environ.get('SHOP_NAME','ကိုသက်+မခိုင်'))); desc=esc((p["business"].get("description", "") if "business" in p else os.environ.get('SHOP_DESCRIPTION','ဖိနပ်လက်ကားဆိုင်')))
+    contact=esc((p["business"].get("contact", "") if "business" in p else os.environ.get('SHOP_CONTACT','Viber: 09459839351 / 09256412616')))
+    address=esc((p["business"].get(("address_my" if mm else "address"), "") if "business" in p else os.environ.get('SHOP_ADDRESS_MM' if mm else 'SHOP_ADDRESS',label('Pyigyidagon Tsp, 53 Street, 128X129 Street, MDY, MMR','ပြည်ကြီးတံခွန်မြို့နယ်၊ ၅၃ လမ်း၊ ၁၂၈ နှင့် ၁၂၉ လမ်းကြား၊ မန္တလေး။'))))
     disclaimer=label('This voucher records a physical movement or exchange; not a new sale or purchase.','ဤပြေစာသည် ပစ္စည်းပြန်အပ် / လဲလှယ်မှု မှတ်တမ်းဖြစ်ပြီး အရောင်း / ဝယ်ယူမှုအသစ် မဟုတ်ပါ။')
     return f'''<!doctype html><html lang="{p['language']}"><meta charset="utf-8"><style>
     *{{box-sizing:border-box}}html,body{{margin:0;background:white;color:black}}body{{width:{width}px;padding:12px;font:20px 'Noto Sans Myanmar','Myanmar Sangam MN','Pyidaungsu',Arial,sans-serif;overflow-wrap:anywhere;line-height:1.45}}header,footer{{text-align:center}}h2,h3,p{{margin:4px 0}}h3{{font-size:20px}}header p,footer{{font-size:16px}}hr{{border:0;border-top:2px dashed black;margin:10px 0}}article{{padding:4px 0;border-bottom:1px dotted black}}.amount{{font-weight:bold}} {'/* CHUE_80MM_LARGE_FONT_V1 */ body {font-size:24px; line-height:1.45;} h2 {font-size:34px; line-height:1.35;} h3 {font-size:24px;} header p, small, footer {font-size:20px;} table {font-size:22px;} td, th {overflow-wrap:anywhere;} .total, .amount {font-size:28px; font-weight:700;} ' if width == 576 else ""}</style><body><header><h2>{name}</h2><p>{desc}</p><p>{address}</p><p>{contact}</p><hr><h2>{esc(p['title_my'] if mm else p['title'])}</h2></header>{heading('Reference','အမှတ်',p['reference'])}{heading('Date','ရက်စွဲ',dt)}{fields}{''.join(sections)}<hr>{amounts}{notes}<footer>{disclaimer}</footer></body></html>'''

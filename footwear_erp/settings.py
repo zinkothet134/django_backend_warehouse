@@ -227,7 +227,7 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": (
-        "rest_framework_simplejwt.authentication.JWTAuthentication",
+        "accounts.tenant_authentication.TenantJWTAuthentication",
     ),
 }
 
@@ -316,3 +316,9 @@ LOGGING = {
     },
 }
 
+# CHUE_TENANT_SECURITY_V1: Reject pre-update tokens, revoked passwords, inactive users.
+SIMPLE_JWT = {
+    **globals().get("SIMPLE_JWT", {}),
+    "CHECK_REVOKE_TOKEN": True,
+    "CHECK_USER_IS_ACTIVE": True,
+}

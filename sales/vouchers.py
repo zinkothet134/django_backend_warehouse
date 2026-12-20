@@ -30,7 +30,7 @@ def section(en, my, items):
 def return_info(r):
     return item(r.order_item.variant, r.quantity, reason=r.reason, disposition=r.disposition)
 
-def build_snapshot(kind, pk):
+def _build_snapshot_without_branding(kind, pk):
     if kind in ('customer-return','customer-dispatch'):
         qs=CustomerReturn.objects.select_related('order_item__order','order_item__variant__product','location','supplier_item__purchase_order__supplier','supplier_item__product_variant__product')
         if kind=='customer-dispatch':
@@ -102,3 +102,9 @@ class QueueVoucher(APIView):
                 return Response(job_status(job),status=201) if created else existing(job)
         except IntegrityError:
             raise ValidationError('Conflicting print request; retry with the same reference.')
+
+
+def build_snapshot(kind, pk):
+    from customers.branding import current_branding
+    order_id, doc = _build_snapshot_without_branding(kind, pk)
+    return order_id, {**doc, "business": current_branding()}
