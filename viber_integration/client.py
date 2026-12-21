@@ -92,7 +92,9 @@ def call_viber(config, action, fields=None):
 
 def account_info(config):
     info = call_viber(config, 'get_account_info')
-    channel_id, name = info.get('Id') or info.get('id'), info.get('chat_hostname')
+    # Accept both the documented Channels API fields and the live id/name response.
+    channel_id = info.get('Id') or info.get('id')
+    name = info.get('chat_hostname') or info.get('name')
     if not isinstance(channel_id, str) or not channel_id or not isinstance(name, str) or not name or len(channel_id)>255 or len(name)>255:
         raise ViberError('Viber did not return valid channel information.')
     members = info.get('members')

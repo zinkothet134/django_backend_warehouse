@@ -57,6 +57,24 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(account_info(configured())['sender_id'],'z')
         with self.assertRaises(ViberError):account_info(configured(sender_id='a'))
 
+    @patch('viber_integration.client.call_viber')
+    def test_accept_live_channel_response_with_name(self, call):
+        call.return_value={'status':0,'status_message':'ok','id':'pa:fake','name':'Fake Test','icon':'',
+                           'members':[{'role':'superadmin','id':'z'},{'role':'superadmin','id':'b'}]}
+        self.assertEqual(account_info(configured()),
+                         {'channel_id':'pa:fake','channel_name':'Fake Test','sender_id':'b'})
+        self.assertEqual(account_info(configured(sender_id='z'))['sender_id'],'z')
+        with self.assertRaises(ViberError):account_info(configured(sender_id='other'))
+
+    @patch('viber_integration.client.call_viber')
+    def test_alternate_name_still_requires_valid_identity_and_superadmin(self, call):
+        valid={'id':'pa:fake','name':'Fake Test','members':[{'role':'superadmin','id':'z'}]}
+        for invalid in ({'id':None},{'name':None},{'name':123},{'name':'x'*256},
+                        {'members':[{'role':'admin','id':'z'}]}):
+            with self.subTest(invalid=invalid):
+                call.return_value={**valid,**invalid}
+                with self.assertRaises(ViberError):account_info(configured())
+
 
 class CatalogTests(unittest.TestCase):
     def test_preview_has_code_prices_and_bundle(self):
