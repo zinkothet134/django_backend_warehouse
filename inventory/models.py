@@ -1,3 +1,5 @@
+import uuid
+
 from django.db import models
 from products.models import ProductVariant
 
@@ -37,3 +39,51 @@ class Stock(models.Model):
     @property
     def is_low_stock(self):
         return self.quantity_on_hand <= self.low_stock_threshold
+
+# Tenant-local bulk import approval and immutable event history. IDs and catalog
+# values are snapshotted so historical records survive catalog/location changes.
+class StockImportBatch(models.Model):
+    class Mode(models.TextChoices):
+        RECEIVE = 'RECEIVE', 'Receive stock'
+        COUNT = 'COUNT', 'Physical stock count'
+
+    class Status(models.TextChoices):
+        APPROVED = 'APPROVED', 'Approved product list'
+        STAGED = 'STAGED', 'Uploaded preview'
+        POSTED = 'POSTED', 'Posted to inventory'
+        CANCELLED = 'CANCELLED', 'Cancelled'
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    reference = models.CharField(max_length=80, unique=True)
+    mode = models.CharField(max_length=10, choices=Mode.choices)
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.APPROVED, db_index=True)
+    location = models.JSONField(default=dict)
+    approved_rows = models.JSONField(default=list)
+    approval_version = models.CharField(max_length=64)
+    approved_by = models.CharField(max_length=255)
+    approved_at = models.DateTimeField(auto_now_add=True)
+    preview_rows = models.JSONField(default=list)
+    preview_version = models.UUIDField(null=True, blank=True)
+    upload_sha256 = models.CharField(max_length=64, blank=True)
+    upload_name = models.CharField(max_length=255, blank=True)
+    uploaded_by = models.CharField(max_length=255, blank=True)
+    uploaded_by_id = models.CharField(max_length=64, blank=True)
+    uploaded_at = models.DateTimeField(null=True, blank=True)
+    posted_by = models.CharField(max_length=255, blank=True)
+    posted_at = models.DateTimeField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-updated_at']
+
+
+class StockImportEvent(models.Model):
+    batch = models.ForeignKey(StockImportBatch, on_delete=models.PROTECT, related_name='events')
+    action = models.CharField(max_length=20)
+    actor = models.CharField(max_length=255)
+    actor_id = models.CharField(max_length=64)
+    details = models.JSONField(default=dict)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['id']
