@@ -1,8 +1,13 @@
 from django.db import transaction
 from django.urls import path
-from . import views
+from . import views, order_assistant
 
 urlpatterns = [
+    path('assistant/analyze/', order_assistant.AnalyzeMessage.as_view()),
+    path('assistant/catalog/', order_assistant.AssistantCatalog.as_view()),
+    path('assistant/quote/', order_assistant.AssistantQuote.as_view()),
+    path('assistant/drafts/', order_assistant.AssistantDraft.as_view()),
+    path('assistant/drafts/<uuid:draft_id>/', order_assistant.AssistantDraftStatus.as_view()),
     path('status/', views.ChannelStatus.as_view()),
     path('test/', views.ChannelTest.as_view()),
     path('setup/', views.ChannelSetup.as_view()),

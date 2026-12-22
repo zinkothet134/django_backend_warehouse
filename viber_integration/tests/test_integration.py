@@ -92,3 +92,58 @@ class ViberTenantTests(TransactionTestCase):
         uncertain=publish();self.assertEqual(uncertain.status_code,201);self.assertEqual(uncertain.data['state'],'UNKNOWN')
         retry=publish();self.assertEqual(retry.status_code,200);self.assertEqual(retry.data['state'],'UNKNOWN')
         self.assertEqual(call.call_count,3)  # the uncertain post was not submitted twice
+
+    def test_order_assistant_quote_and_owner_scoped_draft(self):
+        from sales.models import Order, CartDraft, OrderPayment
+        auth=self.login('vibera.test','testcashier')
+        base='/api/viber/assistant/'
+        message=f'P-{self.product_id} ၃ တွဲ၊ တစ်တွဲ ၆ ရံ လိုချင်ပါတယ်'
+        analyzed=self.client.post(base+'analyze/',{'message':message},format='json',**auth)
+        self.assertEqual(analyzed.status_code,200)
+        suggestion=analyzed.data['suggestions'][0]
+        self.assertEqual((suggestion['quantity'],suggestion['bundle_size']),(3,6))
+        self.assertEqual([x['id'] for x in suggestion['candidates']],[self.variant_id])
+        self.assertNotIn('cost_price',suggestion['candidates'][0])
+        catalog=self.client.get(base+'catalog/',{'search':'TEST-1'},**auth)
+        self.assertEqual(catalog.status_code,200)
+        self.assertEqual(catalog.data[0]['id'],self.variant_id)
+        with tenant_context(self.a):
+            first=Stock.objects.get(variant_id=self.variant_id)
+            other=WarehouseLocation.objects.create(name='Other active location')
+            Stock.objects.create(variant_id=self.variant_id,location=other,quantity_on_hand=5)
+            orders_before=Order.objects.count(); payments_before=OrderPayment.objects.count()
+        bad=self.client.post(base+'quote/',{'items':[{'variant':self.variant_id,'quantity':22}]},format='json',**auth)
+        self.assertEqual(bad.status_code,200); self.assertFalse(bad.data['ready'])
+        self.assertEqual((bad.data['lines'][0]['total_available'],bad.data['lines'][0]['checkout_available']),(25,20))
+        items=[{'variant':self.variant_id,'quantity':18}]
+        quote=self.client.post(base+'quote/',{'items':items},format='json',**auth)
+        self.assertEqual(quote.status_code,200);self.assertTrue(quote.data['ready']);self.assertEqual(quote.data['total'],'108000.00')
+        payload={'items':items,'quote_version':quote.data['quote_version'],'draft_id':str(uuid.uuid4()),'confirmed':True,'customer_name':'Synthetic customer'}
+        with tenant_context(self.a):
+            Stock.objects.filter(pk=first.pk).update(quantity_on_hand=19)
+        stale=self.client.post(base+'drafts/',payload,format='json',**auth)
+        self.assertEqual(stale.status_code,409)
+        with tenant_context(self.a):
+            self.assertEqual(CartDraft.objects.count(),0)
+            Stock.objects.filter(pk=first.pk).update(quantity_on_hand=20)
+        result=self.client.post(base+'drafts/',payload,format='json',**auth)
+        self.assertEqual(result.status_code,201)
+        self.assertEqual(result.data['snapshot']['order_type'],'WHOLESALE')
+        self.assertEqual(result.data['snapshot']['items'][0]['quantity'],18)
+        self.assertEqual(result.data['snapshot']['items'][0]['price_at_sale'],'6000.00')
+        self.assertEqual(self.client.post(base+'drafts/',payload,format='json',**auth).status_code,409)
+        path=base+'drafts/'+payload['draft_id']+'/'
+        self.assertEqual(self.client.get(path,**auth).status_code,200)
+        self.assertEqual(self.client.get('/api/sales/cart-drafts/',**auth).data[0]['id'],payload['draft_id'])
+        a_admin=self.login('vibera.test')
+        self.assertEqual(self.client.get(path,**a_admin).status_code,404)
+        b_admin=self.login('viberb.test')
+        self.assertEqual(self.client.get(path,**b_admin).status_code,404)
+        self.assertIn(self.client.post(base+'quote/',{'items':items},format='json',**{**auth,'HTTP_HOST':'viberb.test'}).status_code,(401,403))
+        with tenant_context(self.a):
+            self.assertEqual(CartDraft.objects.count(),1)
+            self.assertEqual(Order.objects.count(),orders_before)
+            self.assertEqual(OrderPayment.objects.count(),payments_before)
+            self.assertEqual(Stock.objects.get(pk=first.pk).quantity_on_hand,20)
+        with tenant_context(self.b):
+            self.assertFalse(CartDraft.objects.exists())
