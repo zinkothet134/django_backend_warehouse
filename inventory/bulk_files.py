@@ -52,7 +52,7 @@ def quantity(value, mode):
     return n
 
 
-def _xlsx_rows(raw):
+def _xlsx_rows(raw, *, max_columns=MAX_COLUMNS, max_rows=MAX_ROWS):
     # Bound all decompression and reject unsupported OOXML features before parsing.
     try:
         with zipfile.ZipFile(io.BytesIO(raw)) as archive:
@@ -72,11 +72,11 @@ def _xlsx_rows(raw):
                         # can otherwise cause huge row allocations in openpyxl.
                         for node in ElementTree.fromstring(archive.read(entry)).iter():
                             tag = node.tag.rsplit('}', 1)[-1]
-                            if tag == 'row' and int(node.get('r', '0')) > MAX_ROWS + 1:
-                                raise FileProblem('Workbook exceeds 500 data rows.')
+                            if tag == 'row' and int(node.get('r', '0')) > max_rows + 1:
+                                raise FileProblem(f'Workbook exceeds {max_rows} data rows.')
                             if tag == 'c':
                                 col, row = coordinate_from_string(node.get('r', ''))
-                                if row > MAX_ROWS + 1 or column_index_from_string(col) > MAX_COLUMNS:
+                                if row > max_rows + 1 or column_index_from_string(col) > max_columns:
                                     raise FileProblem('Workbook exceeds the row or column limit.')
         book=load_workbook(io.BytesIO(raw),read_only=True,data_only=False,keep_links=False)
         try:
@@ -84,12 +84,12 @@ def _xlsx_rows(raw):
             sheet=book.worksheets[0]
             if not sheet._worksheet_path.startswith('xl/worksheets/') or not sheet._worksheet_path.lower().endswith('.xml'):
                 raise FileProblem('Nonstandard worksheet location. Save as a standard .xlsx workbook.')
-            if (sheet.max_row or 0)>MAX_ROWS+1 or (sheet.max_column or 0)>MAX_COLUMNS:
+            if (sheet.max_row or 0)>max_rows+1 or (sheet.max_column or 0)>max_columns:
                 raise FileProblem('Workbook exceeds the row or column limit.')
             sheet.reset_dimensions()
             for i,row in enumerate(sheet.iter_rows(),1):
-                if i>MAX_ROWS+1: raise FileProblem('Workbook exceeds 500 data rows.')
-                if len(row)>MAX_COLUMNS: raise FileProblem('Workbook exceeds the column limit.')
+                if i>max_rows+1: raise FileProblem(f'Workbook exceeds {max_rows} data rows.')
+                if len(row)>max_columns: raise FileProblem('Workbook exceeds the column limit.')
                 if any(c.data_type in ('f','e') for c in row): raise FileProblem('Formula and error cells are not allowed; paste values instead.')
                 yield [c.value for c in row]
         finally: book.close()

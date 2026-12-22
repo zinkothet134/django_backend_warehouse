@@ -1,4 +1,5 @@
 import re
+import uuid
 from django.db import models
 from django.utils.text import slugify
 
@@ -90,3 +91,29 @@ class ProductVariant(models.Model):
     def __str__(self):
         attr_string = ", ".join([str(av.value) for av in self.attribute_values.all()])
         return f"{self.product.name} ({attr_string or 'No Variants'}) - {self.sku}"
+
+
+class ProductImportBatch(models.Model):
+    class Status(models.TextChoices):
+        REVIEW = 'REVIEW', 'Awaiting admin review'
+        CREATED = 'CREATED', 'Products created'
+        CANCELLED = 'CANCELLED', 'Cancelled'
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    reference = models.CharField(max_length=80, unique=True)
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.REVIEW, db_index=True)
+    rows = models.JSONField(default=list)
+    review_version = models.CharField(max_length=64)
+    source_sha256 = models.CharField(max_length=64)
+    source_name = models.CharField(max_length=255)
+    submitted_by = models.CharField(max_length=255)
+    submitted_by_id = models.CharField(max_length=64)
+    submitted_at = models.DateTimeField(auto_now_add=True)
+    resolved_by = models.CharField(max_length=255, blank=True)
+    resolved_by_id = models.CharField(max_length=64, blank=True)
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    resolution_note = models.CharField(max_length=500, blank=True)
+    created_rows = models.JSONField(default=list)
+
+    class Meta:
+        ordering = ['-submitted_at', '-id']
