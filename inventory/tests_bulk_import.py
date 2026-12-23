@@ -128,3 +128,66 @@ class StockImportTests(TransactionTestCase):
         cancelled = self.api.post(path+'cancel/',{'confirmed':True,'reason':'Price changed'},format='json',**self.admin)
         self.assertEqual(cancelled.status_code,200,cancelled.data)
         self.assertEqual(cancelled.data['status'],'CANCELLED')
+
+
+    def test_inline_price_edit_admin_only_tenant_scoped_and_stale_approval(self):
+        path = self.approve('PRICE-OLD', 'RECEIVE')
+        selection = {'location_id':self.location, 'variant_ids':[self.variant]}
+        review = self.api.post(BASE+'review/',selection,format='json',**self.admin)
+        self.assertEqual(review.status_code,200,review.data)
+        editor = BASE+f'catalog/{self.variant}/prices/'
+        original = {'cost_price':'4000.00','wholesale_price':'6000.00','retail_price':'7000.00'}
+        corrected = {'cost_price':'4200.00','wholesale_price':'6500.00','retail_price':'7500.00'}
+        payload = {'expected_sku':'TEST-1','expected_prices':original,
+                   'prices':corrected,'confirmed':True}
+        for auth in (self.staff,self.cashier):
+            self.assertEqual(self.api.post(editor,payload,format='json',**auth).status_code,403)
+        crossed = {**self.admin,'HTTP_HOST':'bulkb.test'}
+        self.assertIn(self.api.post(editor,payload,format='json',**crossed).status_code,(401,403))
+        for invalid_payload in (
+            {**payload,'confirmed':False},
+            {**payload,'prices':{**corrected,'cost_price':'-1'}},
+            {**payload,'prices':{**corrected,'retail_price':'100000000'}},
+            {**payload,'prices':{**corrected,'wholesale_price':'6.123'}},
+            {**payload,'prices':{**corrected,'wholesale_price':'1e4'}},
+            {**payload,'prices':{**corrected,'retail_price':True}},
+            {**payload,'prices':{**corrected,'sku':'INJECTED'}},
+        ):
+            self.assertEqual(self.api.post(editor,invalid_payload,format='json',**self.admin).status_code,400)
+        with tenant_context(self.a):
+            variant = ProductVariant.objects.get(pk=self.variant)
+            self.assertEqual(str(variant.cost_price),'4000.00')
+        result = self.api.post(editor,payload,format='json',**self.admin)
+        self.assertEqual(result.status_code,200,result.data)
+        self.assertEqual({k:result.data[k] for k in corrected},corrected)
+        self.assertEqual(self.stock(),20)
+        self.assertEqual(self.api.post(editor,payload,format='json',**self.admin).status_code,409)
+        self.assertEqual(self.api.post(editor,{**payload,'expected_sku':'WRONG','expected_prices':corrected},
+                                       format='json',**self.admin).status_code,409)
+        stale = {**selection,'reference':'STALE-PRICE','mode':'RECEIVE',
+                 'review_version':review.data['review_version'],'confirmed':True}
+        self.assertEqual(self.api.post(BASE+'batches/',stale,format='json',**self.admin).status_code,409)
+        # Old approved batch remains immutable and cannot import against stale prices.
+        self.assertEqual(self.upload(path,'PRICE-OLD',5).status_code,409)
+        self.assertEqual(self.stock(),20)
+        detail = self.api.get(path,**self.admin)
+        self.assertEqual(detail.data['approved_rows'][0]['wholesale_price'],'6000.00')
+        fresh = self.api.post(BASE+'review/',selection,format='json',**self.admin)
+        self.assertEqual(fresh.data['rows'][0]['wholesale_price'],'6500.00')
+        self.approve('PRICE-NEW','RECEIVE')
+        with tenant_context(self.b):
+            self.assertEqual(str(ProductVariant.objects.get(sku='TEST-1').wholesale_price),'6000.00')
+            self.assertEqual(Stock.objects.get(variant__sku='TEST-1').quantity_on_hand,20)
+
+    def test_inline_price_edit_zero_and_inactive_sku(self):
+        editor = BASE+f'catalog/{self.variant}/prices/'
+        original = {'cost_price':'4000.00','wholesale_price':'6000.00','retail_price':'7000.00'}
+        payload = {'expected_sku':'TEST-1','expected_prices':original,
+                   'prices':{**original,'retail_price':'0'},'confirmed':True}
+        result = self.api.post(editor,payload,format='json',**self.admin)
+        self.assertEqual(result.status_code,200,result.data)
+        self.assertEqual(result.data['retail_price'],'0.00')
+        with tenant_context(self.a):
+            ProductVariant.objects.filter(pk=self.variant).update(is_active=False)
+        self.assertEqual(self.api.post(editor,payload,format='json',**self.admin).status_code,409)
+        self.assertEqual(self.stock(),20)

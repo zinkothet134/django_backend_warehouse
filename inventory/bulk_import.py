@@ -1,6 +1,8 @@
 """Tenant-scoped stock imports. All inventory writes are atomic and explicit."""
 import hashlib
 import json
+import re
+from decimal import Decimal
 import unicodedata
 import uuid
 from pathlib import PurePath
@@ -181,6 +183,62 @@ def catalog(request):
         qs = qs.filter(expr)
     variants = qs.order_by('sku')[:100].select_related('product').prefetch_related('attribute_values__attribute')
     return Response([snapshot(v) for v in variants])
+
+
+PRICE_FIELDS = ('cost_price', 'wholesale_price', 'retail_price')
+
+
+def price_values(data, *, expected=False):
+    # Use exact decimal strings rather than binary floats or silently rounded
+    # prices. Zero is supported by the existing catalog (including unset prices).
+    if not isinstance(data, dict) or set(data) != set(PRICE_FIELDS):
+        invalid('Provide cost, wholesale and retail prices.')
+    values = {}
+    pattern = r'-?[0-9]{1,8}(?:\.[0-9]{1,2})?' if expected else r'[0-9]{1,8}(?:\.[0-9]{1,2})?'
+    for field in PRICE_FIELDS:
+        value = data[field]
+        if not isinstance(value, str) or not re.fullmatch(pattern, value):
+            invalid(f'{field}: enter an amount from 0 to 99,999,999.99 with at most two decimal places.')
+        values[field] = Decimal(value).quantize(Decimal("0.01"))
+    return values
+
+
+@api_view(['POST'])
+@permission_classes([ImportPermission])
+@transaction.atomic
+def update_catalog_prices(request, variant_id):
+    """Save exactly one active catalog SKU's prices, without changing inventory."""
+    admin(request)
+    data = request.data
+    if (not isinstance(data, dict) or
+            set(data) != {'expected_sku', 'expected_prices', 'prices', 'confirmed'} or
+            data.get('confirmed') is not True or not isinstance(data.get('expected_sku'), str)):
+        invalid('Confirm the catalog price change and provide the original SKU and prices.')
+    expected = price_values(data['expected_prices'], expected=True)
+    prices = price_values(data['prices'])
+    # Match the stock approval lock order: product first, then variant. An
+    # approval or stock posting cannot race past this price change.
+    variant_id = positive_id(variant_id)
+    product_id = catalog_qs().filter(pk=variant_id).values_list('product_id', flat=True).first()
+    if product_id is None:
+        raise Conflict('This SKU is missing or inactive. Refresh the catalog.')
+    product = Product.objects.select_for_update().filter(pk=product_id, is_active=True).first()
+    if product is None:
+        raise Conflict('This product is missing or inactive. Refresh the catalog.')
+    variant = ProductVariant.objects.select_for_update().filter(
+        pk=variant_id, product_id=product.pk, is_active=True).first()
+    if variant is None or variant.sku != data['expected_sku']:
+        raise Conflict('This SKU changed. Refresh the catalog before editing.')
+    if any(getattr(variant, field) != expected[field] for field in PRICE_FIELDS):
+        raise Conflict('Catalog prices changed since you loaded this row. Cancel editing, then search or review again.')
+    changed = [field for field in PRICE_FIELDS if getattr(variant, field) != prices[field]]
+    for field in changed:
+        setattr(variant, field, prices[field])
+    if changed:
+        variant.save(update_fields=changed)
+    # Previously approved snapshots are intentionally untouched. Existing
+    # assert_catalog checks require a new approval if their prices changed.
+    return Response(snapshot(variant))
 
 
 @api_view(['POST'])
