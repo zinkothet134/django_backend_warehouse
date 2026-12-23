@@ -2,6 +2,7 @@
 from django.urls import path, include
 from rest_framework.routers import DefaultRouter
 from . import bulk_product_import
+from . import photo_views
 from .price_export import download_price_list
 from .views import CategoryViewSet, BrandViewSet, ProductViewSet, ProductVariantViewSet, AttributeViewSet, AttributeValueViewSet
 
@@ -24,5 +25,7 @@ urlpatterns = [
     path('bulk-create/batches/<uuid:batch_id>/', bulk_product_import.detail),
     path('bulk-create/batches/<uuid:batch_id>/approve/', bulk_product_import.approve),
     path('bulk-create/batches/<uuid:batch_id>/cancel/', bulk_product_import.cancel),
+    path('photos/thumbnails/', photo_views.thumbnails, name='product-photo-thumbnails'),
+    path('catalog/<int:product_id>/photo/', photo_views.product_photo, name='product-photo'),
     path('', include(router.urls)),
 ]

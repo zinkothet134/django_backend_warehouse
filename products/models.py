@@ -117,3 +117,10 @@ class ProductImportBatch(models.Model):
 
     class Meta:
         ordering = ['-submitted_at', '-id']
+
+
+class ProductPhoto(models.Model):
+    product = models.OneToOneField(Product, on_delete=models.CASCADE, primary_key=True, related_name='catalog_photo')
+    image_jpeg = models.BinaryField(editable=False)
+    thumbnail_jpeg = models.BinaryField(editable=False)
+    updated_at = models.DateTimeField(auto_now=True)
