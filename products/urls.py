@@ -2,6 +2,7 @@
 from django.urls import path, include
 from rest_framework.routers import DefaultRouter
 from . import bulk_product_import
+from .price_export import download_price_list
 from .views import CategoryViewSet, BrandViewSet, ProductViewSet, ProductVariantViewSet, AttributeViewSet, AttributeValueViewSet
 
 # The router automatically generates standard RESTful URLs for our viewsets
@@ -16,6 +17,7 @@ router.register(r'attributes', AttributeViewSet)
 router.register(r'attribute-values', AttributeValueViewSet)
 
 urlpatterns = [
+    path('price-list/export/', download_price_list, name='product-price-list-export'),
     path('bulk-create/options/', bulk_product_import.options),
     path('bulk-create/template/', bulk_product_import.download_template),
     path('bulk-create/batches/', bulk_product_import.batches),
