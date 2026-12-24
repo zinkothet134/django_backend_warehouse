@@ -3,6 +3,7 @@ from rest_framework import viewsets
 from rest_framework.permissions import IsAuthenticated
 from accounts.permissions import isWarehouseStaff 
 from .pagination import ProductPagination
+from .product_code import parse_product_code
 from rest_framework import filters
 from rest_framework import status
 from rest_framework.response import Response
@@ -107,9 +108,13 @@ class ProductVariantViewSet(DynamicPermissionViewSet):
 
     def get_queryset(self):
     # 🌟 Only return variants if their parent product is ACTIVE
-        return ProductVariant.objects.filter(
-            product__is_active=True
-        ).select_related(
+        qs = ProductVariant.objects.filter(product__is_active=True)
+        # An explicit P-code filter is used by the POS text search. Normal
+        # search= (including barcode scans) retains the existing behavior.
+        if getattr(self, 'action', None) == 'list' and 'product_code' in self.request.query_params:
+            product_id = parse_product_code(self.request.query_params.get('product_code'))
+            qs = qs.filter(product_id=product_id) if product_id is not None else qs.none()
+        return qs.select_related(
             'product'
         ).prefetch_related(
             'attribute_values__attribute'
