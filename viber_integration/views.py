@@ -22,6 +22,7 @@ from rest_framework.exceptions import ValidationError
 from accounts.permissions import IsAdminUser
 from customers.models import Domain
 from products.models import Product, ProductVariant, AttributeValue
+from products.pagination import ProductPagination
 from .catalog import code_line, make_preview, product_code
 from .client import ConfigurationError, ViberError, parse_config, account_info, call_viber
 from .models import ViberConnection, ViberPost
@@ -152,7 +153,14 @@ class CatalogSearch(AdminView):
             if code_id.isascii() and code_id.isdigit() and len(code_id)<=18:
                 condition|=Q(pk=int(code_id))
             qs=qs.filter(condition).distinct()
-        return Response([{'id':p.pk,'name':p.name,'code':product_code(p.pk)} for p in qs.order_by('name','id')[:50]])
+        qs = qs.order_by('name', 'id')
+        def records(products):
+            return [{'id':p.pk,'name':p.name,'code':product_code(p.pk)} for p in products]
+        if 'page' in request.query_params:
+            paginator = ProductPagination()
+            page = paginator.paginate_queryset(qs, request, view=self)
+            return paginator.get_paginated_response(records(page))
+        return Response(records(qs[:50]))
 
 
 class CatalogProduct(AdminView):

@@ -13,6 +13,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from inventory.models import Stock
+from products.pagination import ProductPagination
 from .models import Order, CustomerReturn, ProductExchange, ProductExchangeLine, CustomerReturnSettlement
 from .returns import require_admin
 
@@ -93,11 +94,23 @@ class ExchangeOptions(APIView):
             qs = qs.filter(Q(variant__sku__icontains=search) | Q(variant__barcode__icontains=search) | Q(variant__product__name__icontains=search) | Q(variant__attribute_values__value__icontains=search)).distinct()
         else:
             qs = qs.filter(variant_id=r.order_item.variant_id)
-        results = []
-        for s in qs.order_by("variant__sku", "location_id", "pk")[:41]:
-            price = exchange_price(order, r.order_item, s.variant)
-            if price > ZERO:
-                results.append({"stock_id": s.pk, "sku": s.variant.sku, "name": s.variant.product.name, "location": s.location.name, "available": s.quantity_on_hand, "unit_price": str(price)})
+        # Apply the same positive-price rule as exchange_price before pagination,
+        # so ineligible rows cannot consume the first page of eligible matches.
+        item = r.order_item
+        price_field = "variant__wholesale_price__gt" if order.order_type == "WHOLESALE" else "variant__retail_price__gt"
+        eligible = ~Q(variant_id=item.variant_id) & Q(**{price_field: ZERO})
+        if item.price_at_sale > ZERO:
+            eligible |= Q(variant_id=item.variant_id)
+        qs = qs.filter(eligible).order_by("variant__sku", "location_id", "pk")
+
+        def records(stocks):
+            return [{"stock_id": s.pk, "sku": s.variant.sku, "name": s.variant.product.name, "location": s.location.name, "available": s.quantity_on_hand, "unit_price": str(exchange_price(order, item, s.variant))} for s in stocks]
+
+        if "page" in request.query_params:
+            paginator = ProductPagination()
+            page = paginator.paginate_queryset(qs, request, view=self)
+            return paginator.get_paginated_response(records(page))
+        results = records(qs[:41])
         return Response({"results": results[:40], "more": len(results)>40})
 
 

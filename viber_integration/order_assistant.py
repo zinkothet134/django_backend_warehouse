@@ -11,6 +11,7 @@ from rest_framework.exceptions import ValidationError
 from django.shortcuts import get_object_or_404
 from accounts.permissions import IsSalesStaff
 from products.models import ProductVariant, AttributeValue
+from products.pagination import ProductPagination
 from sales.models import CartDraft
 from sales.order_actions import DraftInput, snapshot, draft_record, staff
 from .views import BusinessTenant
@@ -82,11 +83,19 @@ class AnalyzeMessage(AssistantView):
 class AssistantCatalog(AssistantView):
     def get(self, request):
         search = request.query_params.get('search','').strip()[:150]
-        if not search: return Response([])
-        condition = Q(sku__icontains=search)|Q(product__name__icontains=search)|Q(product__brand__name__icontains=search)
-        code = search[2:] if search.upper().startswith('P-') else ''
-        if code.isascii() and code.isdigit() and len(code)<=18: condition |= Q(product_id=int(code))
-        return Response(rows_for(active_variants().filter(condition),LIMIT))
+        if search:
+            condition = Q(sku__icontains=search)|Q(product__name__icontains=search)|Q(product__brand__name__icontains=search)
+            code = search[2:] if search.upper().startswith('P-') else ''
+            if code.isascii() and code.isdigit() and len(code)<=18: condition |= Q(product_id=int(code))
+            qs = active_variants().filter(condition)
+        else:
+            qs = active_variants().none()
+        if 'page' in request.query_params:
+            paginator = ProductPagination()
+            ids = qs.order_by('product_id', 'id').values_list('pk', flat=True)
+            page = paginator.paginate_queryset(ids, request, view=self)
+            return paginator.get_paginated_response(rows_for(active_variants().filter(pk__in=list(page))))
+        return Response(rows_for(qs, LIMIT))
 
 
 class QuoteLine(serializers.Serializer):

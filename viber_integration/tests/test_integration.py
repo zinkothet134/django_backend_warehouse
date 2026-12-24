@@ -147,3 +147,91 @@ class ViberTenantTests(TransactionTestCase):
             self.assertEqual(Stock.objects.get(pk=first.pk).quantity_on_hand,20)
         with tenant_context(self.b):
             self.assertFalse(CartDraft.objects.exists())
+
+    def test_catalog_pagination_129_active_products_and_legacy_clients(self):
+        with tenant_context(self.a):
+            products = Product.objects.bulk_create([Product(name=f'PageTest {i:03d}') for i in range(129)])
+            variants = ProductVariant.objects.bulk_create([
+                ProductVariant(product=p, sku=f'PAGE-{i:03d}', wholesale_price=6000, retail_price=7000)
+                for i, p in enumerate(products)
+            ])
+            archived = Product.objects.create(name='PageTest archived', is_active=False)
+            ProductVariant.objects.create(product=archived, sku='PAGE-ARCHIVED', wholesale_price=1, retail_price=1)
+        admin = self.login('vibera.test')
+        cashier = self.login('vibera.test','testcashier')
+        endpoints = [
+            ('/api/products/variants/', admin, {v.pk for v in variants}),
+            ('/api/products/catalog/', admin, {p.pk for p in products}),
+            ('/api/viber/products/', admin, {p.pk for p in products}),
+            ('/api/viber/assistant/catalog/', cashier, {v.pk for v in variants}),
+        ]
+        for endpoint, auth, expected in endpoints:
+            with self.subTest(endpoint=endpoint):
+                first = self.client.get(endpoint, {'search':'PageTest','page':1,'page_size':100}, **auth)
+                second = self.client.get(endpoint, {'search':'PageTest','page':2,'page_size':100}, **auth)
+                self.assertEqual(first.status_code, 200)
+                self.assertEqual(second.status_code, 200)
+                self.assertEqual(first.data['count'], 129)
+                self.assertEqual(second.data['count'], 129)
+                self.assertEqual(len(first.data['results']), 100)
+                self.assertEqual(len(second.data['results']), 29)
+                self.assertIsNotNone(first.data['next'])
+                self.assertIsNone(second.data['next'])
+                all_ids = [x['id'] for x in first.data['results'] + second.data['results']]
+                self.assertEqual(set(all_ids), expected)
+                self.assertEqual(len(all_ids), len(set(all_ids)))
+        self.assertEqual(len(self.client.get('/api/viber/products/',{'search':'PageTest'},**admin).data),50)
+        self.assertEqual(len(self.client.get('/api/viber/assistant/catalog/',{'search':'PageTest'},**cashier).data),60)
+        self.assertEqual(self.client.get('/api/viber/products/',{'page':1},**cashier).status_code,403)
+        other = self.login('viberb.test')
+        response = self.client.get('/api/viber/products/',{'search':'PageTest','page':1,'page_size':100},**other)
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(response.data['count'],0)
+
+    def test_exchange_pagination_preserves_price_and_stock_eligibility(self):
+        from decimal import Decimal
+        from sales.models import Order, OrderItem, CustomerReturn
+        with tenant_context(self.a):
+            product = Product.objects.create(name='ExchangePageTest')
+            loc = WarehouseLocation.objects.get(name='Test stock')
+            variants = ProductVariant.objects.bulk_create([
+                ProductVariant(product=product,sku=f'EX-PAGE-{i:03d}',wholesale_price=6000,retail_price=7000)
+                for i in range(129)
+            ])
+            stocks = Stock.objects.bulk_create([Stock(variant=v,location=loc,quantity_on_hand=20) for v in variants])
+            zero = ProductVariant.objects.create(product=product,sku='EX-PAGE-PRICE-ZERO',wholesale_price=0,retail_price=7000)
+            Stock.objects.create(variant=zero,location=loc,quantity_on_hand=20)
+            short = ProductVariant.objects.create(product=product,sku='EX-PAGE-SHORT',wholesale_price=6000,retail_price=7000)
+            Stock.objects.create(variant=short,location=loc,quantity_on_hand=0)
+            inactive = ProductVariant.objects.create(product=product,sku='EX-PAGE-INACTIVE',wholesale_price=6000,retail_price=7000,is_active=False)
+            Stock.objects.create(variant=inactive,location=loc,quantity_on_hand=20)
+            original = ProductVariant.objects.get(pk=self.variant_id)
+            original.wholesale_price = 0
+            original.save(update_fields=['wholesale_price'])
+            order = Order.objects.create(order_type='WHOLESALE',total_amount=5500)
+            item = OrderItem.objects.create(order=order,variant=original,quantity=1,price_at_sale=5500)
+            returned = CustomerReturn.objects.create(order_item=item,request_id=uuid.uuid4(),quantity=1,reason='OTHER',disposition='RESTOCK',location=loc,received_by='testadmin')
+            path = f'/api/sales/orders/{order.pk}/returns/{returned.pk}/exchange-options/'
+        admin = self.login('vibera.test')
+        legacy = self.client.get(path,{'search':'ExchangePageTest'},**admin)
+        self.assertEqual(legacy.status_code,200)
+        self.assertEqual(len(legacy.data['results']),40)
+        self.assertTrue(legacy.data['more'])
+        first = self.client.get(path,{'search':'ExchangePageTest','page':1,'page_size':100},**admin)
+        second = self.client.get(path,{'search':'ExchangePageTest','page':2,'page_size':100},**admin)
+        self.assertEqual(first.status_code,200)
+        self.assertEqual(second.status_code,200)
+        self.assertEqual(first.data['count'],129)
+        self.assertEqual(len(first.data['results']),100)
+        self.assertEqual(len(second.data['results']),29)
+        results = first.data['results'] + second.data['results']
+        self.assertEqual({s['stock_id'] for s in results},{s.pk for s in stocks})
+        self.assertTrue(all(Decimal(s['unit_price']) == Decimal('6000') for s in results))
+        same_sku = self.client.get(path,{'page':1},**admin)
+        self.assertEqual(same_sku.data['count'],1)
+        self.assertEqual(Decimal(same_sku.data['results'][0]['unit_price']),Decimal('5500'))
+        cashier = self.login('vibera.test','testcashier')
+        self.assertEqual(self.client.get(path,{'search':'ExchangePageTest','page':1},**cashier).status_code,403)
+        with tenant_context(self.a):
+            self.assertEqual(Order.objects.count(),1)
+            self.assertEqual(Stock.objects.filter(pk__in=[s.pk for s in stocks],quantity_on_hand=20).count(),129)
