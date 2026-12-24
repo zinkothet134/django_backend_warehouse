@@ -28,7 +28,10 @@ def section(en, my, items):
     return dict(en=en, my=my, items=items)
 
 def return_info(r):
-    return item(r.order_item.variant, r.quantity, reason=r.reason, disposition=r.disposition)
+    line = item(r.order_item.variant, r.quantity, reason=r.reason, disposition=r.disposition)
+    if r.order_item.display_product_name is not None:
+        line['name'] = r.order_item.display_product_name
+    return line
 
 def _build_snapshot_without_branding(kind, pk):
     if kind in ('customer-return','customer-dispatch'):

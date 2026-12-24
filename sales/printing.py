@@ -52,7 +52,7 @@ def snapshot(order, *, include_customer_balance=True):
         "amount_paid": None if order.payment_status == "UNVERIFIED" else str(order.amount_paid),
         "balance_due": None if order.balance_due is None else str(order.balance_due),
         "payment_due_date": str(order.payment_due_date) if order.payment_due_date else None,
-        "items": [{"name": i.variant.product.name if i.variant_id else "Unknown Product", "quantity": i.quantity,
+        "items": [{"name": i.display_product_name if i.display_product_name is not None else "Unknown Product", "quantity": i.quantity,
                    "price": str(i.price_at_sale), "total": str(i.line_total)} for i in order.items.select_related("variant__product").all()],
     }
 

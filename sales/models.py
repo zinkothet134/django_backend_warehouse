@@ -95,6 +95,8 @@ class OrderItem(models.Model):
         "products.ProductVariant", on_delete=models.SET_NULL, null=True,
     )
     deducted_stock = models.ForeignKey("inventory.Stock", null=True, blank=True, on_delete=models.PROTECT, related_name="sold_order_items")
+    # Name as displayed at checkout, independent of future catalog renames.
+    product_name_at_sale = models.CharField(max_length=255, null=True, blank=True, editable=False)
     quantity = models.IntegerField(default=1)
     price_at_sale = models.DecimalField(max_digits=10, decimal_places=2)
     cost_at_sale = models.DecimalField(
@@ -105,6 +107,17 @@ class OrderItem(models.Model):
         permissions = [
             ("override_unit_price", "Can override the standard POS unit price"),
         ]
+
+    def save(self, *args, **kwargs):
+        if self._state.adding and self.product_name_at_sale is None and self.variant_id:
+            self.product_name_at_sale = self.variant.product.name
+        super().save(*args, **kwargs)
+
+    @property
+    def display_product_name(self):
+        if self.product_name_at_sale is not None:
+            return self.product_name_at_sale
+        return self.variant.product.name if self.variant_id else None
 
     @property
     def line_total(self):

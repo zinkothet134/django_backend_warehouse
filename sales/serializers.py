@@ -22,7 +22,7 @@ def can_override_unit_price(user):
 
 class OrderItemSerializer(serializers.ModelSerializer):
     sku = serializers.ReadOnlyField(source="variant.sku")
-    product_name = serializers.ReadOnlyField(source="variant.product.name")
+    product_name = serializers.ReadOnlyField(source="display_product_name")
     line_total = serializers.ReadOnlyField()
     cost_total = serializers.ReadOnlyField()
     profit_total = serializers.ReadOnlyField()
@@ -240,6 +240,7 @@ class OrderSerializer(serializers.ModelSerializer):
         for variant, stock, quantity, requested_price in prepared:
             OrderItem.objects.create(
                 order=order, variant=variant, quantity=quantity, deducted_stock=stock,
+                product_name_at_sale=variant.product.name,
                 price_at_sale=requested_price,
                 cost_at_sale=variant.cost_price or Decimal("0.00"),
             )

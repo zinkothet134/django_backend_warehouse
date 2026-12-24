@@ -61,6 +61,13 @@ def item_name(variant):
     return f'{variant.product.name} · {variant.sku}' if variant else 'Unknown product'
 
 
+def sold_item_name(i):
+    name = i.display_product_name
+    if name is None:
+        return 'Unknown product'
+    return f'{name} · {i.variant.sku}' if i.variant_id else name
+
+
 class ReturnsCentre(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -74,24 +81,24 @@ class ReturnsCentre(APIView):
         if tab == 'sales':
             qs = Order.objects.filter(status='COMPLETED').prefetch_related('items__variant__product')
             date = 'created_at'
-            fields = ('customer_name','customer__name','customer__phone','items__variant__sku','items__variant__product__name','items__variant__barcode')
+            fields = ('customer_name','customer__name','customer__phone','items__variant__sku','items__product_name_at_sale','items__variant__product__name','items__variant__barcode')
             ids = [('pk', ('REC',))]
             def convert(o):
-                return row(ref('REC',o.pk),o.created_at,o.customer_name, '; '.join(item_name(i.variant) for i in o.items.all()),sum(i.quantity for i in o.items.all()),o.status,order_id=o.pk)
+                return row(ref('REC',o.pk),o.created_at,o.customer_name, '; '.join(sold_item_name(i) for i in o.items.all()),sum(i.quantity for i in o.items.all()),o.status,order_id=o.pk)
         elif tab in ('returns','defective'):
             qs = CustomerReturn.objects.select_related('order_item__order','order_item__variant__product','supplier_item__purchase_order','exchange_line','financial_settlement')
             if tab == 'defective': qs = qs.filter(disposition='QUARANTINE',dispatched_at__isnull=True)
             date = 'created_at'
-            fields = ('order_item__order__customer_name','order_item__variant__sku','order_item__variant__product__name','order_item__variant__barcode','notes')
+            fields = ('order_item__order__customer_name','order_item__variant__sku','order_item__product_name_at_sale','order_item__variant__product__name','order_item__variant__barcode','notes')
             ids = [('pk',('RET','CR')),('order_item__order_id',('REC',)),('supplier_item__purchase_order_id',('PO',))]
             def convert(r):
                 exchanged = hasattr(r,'exchange_line')
                 state = 'DISPATCHED' if r.dispatched_at else 'QUARANTINE' if r.disposition == 'QUARANTINE' else 'RESTOCK'
-                return row(ref('CR',r.pk),r.created_at,r.order_item.order.customer_name,item_name(r.order_item.variant),r.quantity,state,order_id=r.order_item.order_id,po_id=r.supplier_item.purchase_order_id if r.supplier_item_id else None,reason=r.reason,exchanged=exchanged,financially_settled=hasattr(r,"financial_settlement"))
+                return row(ref('CR',r.pk),r.created_at,r.order_item.order.customer_name,sold_item_name(r.order_item),r.quantity,state,order_id=r.order_item.order_id,po_id=r.supplier_item.purchase_order_id if r.supplier_item_id else None,reason=r.reason,exchanged=exchanged,financially_settled=hasattr(r,"financial_settlement"))
         elif tab == 'exchanges':
             qs = ProductExchange.objects.select_related('order').prefetch_related('lines')
             date = 'created_at'
-            fields = ('order__customer_name','lines__replacement_sku','lines__replacement_name','lines__customer_return__order_item__variant__sku','lines__customer_return__order_item__variant__product__name','notes')
+            fields = ('order__customer_name','lines__replacement_sku','lines__replacement_name','lines__customer_return__order_item__variant__sku','lines__customer_return__order_item__product_name_at_sale','lines__customer_return__order_item__variant__product__name','notes')
             ids = [('pk',('EXC',)),('order_id',('REC',))]
             def convert(e):
                 return row(ref('EXC',e.pk),e.created_at,e.order.customer_name,'; '.join(f'{l.replacement_name} · {l.replacement_sku}' for l in e.lines.all()),sum(l.quantity for l in e.lines.all()),'COMPLETED',order_id=e.order_id,additional_paid=str(e.additional_paid))

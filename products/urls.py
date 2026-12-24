@@ -1,7 +1,7 @@
 # products/urls.py
 from django.urls import path, include
 from rest_framework.routers import DefaultRouter
-from . import bulk_product_import
+from . import bulk_product_import, name_update
 from . import photo_views
 from .price_export import download_price_list
 from .views import CategoryViewSet, BrandViewSet, ProductViewSet, ProductVariantViewSet, AttributeViewSet, AttributeValueViewSet
@@ -19,6 +19,11 @@ router.register(r'attribute-values', AttributeValueViewSet)
 
 urlpatterns = [
     path('price-list/export/', download_price_list, name='product-price-list-export'),
+    path('name-update/template/', name_update.template),
+    path('name-update/batches/', name_update.batches),
+    path('name-update/batches/<uuid:batch_id>/', name_update.detail),
+    path('name-update/batches/<uuid:batch_id>/approve/', name_update.approve),
+    path('name-update/batches/<uuid:batch_id>/cancel/', name_update.cancel),
     path('bulk-create/options/', bulk_product_import.options),
     path('bulk-create/template/', bulk_product_import.download_template),
     path('bulk-create/batches/', bulk_product_import.batches),
