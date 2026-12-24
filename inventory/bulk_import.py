@@ -19,7 +19,7 @@ from rest_framework.response import Response
 
 from products.models import Product, ProductVariant
 from .models import Stock, WarehouseLocation, StockImportBatch as Batch, StockImportEvent
-from .bulk_files import MAX_FILE, MAX_ROWS, FileProblem, build_template, match_rows, read_table, stock_after
+from .bulk_files import STOCK_MAX_FILE, MAX_ROWS, FileProblem, build_template, match_rows, read_table, stock_after
 
 
 class Conflict(APIException):
@@ -104,7 +104,7 @@ def selected_ids(data):
     raw = data.get('variant_ids', [])
     skus = data.get('skus', [])
     if not isinstance(raw, list) or not isinstance(skus, list) or len(raw) + len(skus) > MAX_ROWS:
-        invalid('Choose 1–500 SKUs.')
+        invalid(f'Choose 1–{MAX_ROWS} SKUs.')
     ids = set(positive_id(x) for x in raw)
     if any(not isinstance(s, str) or not s.strip() or len(s.strip()) > 50 for s in skus):
         invalid('Enter valid SKU codes.')
@@ -116,7 +116,7 @@ def selected_ids(data):
             invalid('Unknown or inactive SKU: ' + ', '.join(sorted(missing)[:10]))
         ids.update(matches.values())
     if not ids or len(ids) > MAX_ROWS:
-        invalid('Choose 1–500 SKUs.')
+        invalid(f'Choose 1–{MAX_ROWS} SKUs.')
     return sorted(ids)
 
 
@@ -181,8 +181,25 @@ def catalog(request):
         if q.upper().startswith('P-') and q[2:].isdigit() and len(q) < 12:
             expr |= Q(product_id=int(q[2:]))
         qs = qs.filter(expr)
-    variants = qs.order_by('sku')[:100].select_related('product').prefetch_related('attribute_values__attribute')
-    return Response([snapshot(v) for v in variants])
+    qs = qs.order_by('sku', 'pk').select_related('product').prefetch_related('attribute_values__attribute')
+    if request.query_params.get('all') == '1':
+        # Fetch exactly the current matching tenant catalog. Never return a
+        # truncated list that could be mistaken for a complete stock template.
+        variants = list(qs[:MAX_ROWS + 1])
+        if len(variants) > MAX_ROWS:
+            invalid(f'More than {MAX_ROWS} SKUs match. Filter by product or brand and create separate approved batches.')
+        return Response({'results': [snapshot(v) for v in variants], 'count': len(variants)})
+    # Keep the original response for older deployed clients during rollout.
+    if 'page' not in request.query_params:
+        return Response([snapshot(v) for v in qs[:100]])
+    page = positive_id(request.query_params['page'])
+    page_size = 100
+    total = qs.count()
+    start = (page - 1) * page_size
+    if page > 1 and start >= total:
+        invalid('Catalog page is no longer available. Search again.')
+    return Response({'results': [snapshot(v) for v in qs[start:start + page_size]],
+                     'count': total, 'page': page, 'page_size': page_size})
 
 
 PRICE_FIELDS = ('cost_price', 'wholesale_price', 'retail_price')
@@ -317,9 +334,9 @@ def upload(request, batch_id):
     if not serialize(b, request)['can_upload']:
         raise Conflict('This batch cannot be uploaded or replaced by your account.')
     file = request.FILES.get('file')
-    if not file or file.size > MAX_FILE:
-        invalid('Choose an Excel or CSV file up to 2 MB.')
-    raw = file.read(MAX_FILE + 1)
+    if not file or file.size > STOCK_MAX_FILE:
+        invalid('Choose an Excel or CSV file up to 8 MB.')
+    raw = file.read(STOCK_MAX_FILE + 1)
     try:
         selected = match_rows(read_table(raw, file.name), b.approved_rows, b.reference, b.location['name'], b.mode)
     except FileProblem as e:
@@ -379,9 +396,12 @@ def post_stock(request, batch_id):
             if not created:
                 raise Conflict('Stock changed after upload. Recheck quantities and upload a new preview.')
         changes.append((s, row['after']))
+    updated_at = timezone.now()
     for s, after in changes:
         s.quantity_on_hand = after
-        s.save(update_fields=['quantity_on_hand', 'last_updated'])
+        s.last_updated = updated_at
+    Stock.objects.bulk_update([s for s, _ in changes],
+                              ['quantity_on_hand', 'last_updated'], batch_size=250)
     b.status = Batch.Status.POSTED
     b.posted_by = actor(request)
     b.posted_at = timezone.now()

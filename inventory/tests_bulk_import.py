@@ -1,5 +1,7 @@
 """Disposable local PostgreSQL only; creates synthetic tenant schemas."""
 from io import BytesIO
+import csv
+from io import StringIO
 from django.contrib.auth import get_user_model
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection
@@ -10,6 +12,7 @@ from openpyxl import load_workbook
 from customers.models import Client, Domain
 from products.models import Product, ProductVariant
 from .models import Stock, WarehouseLocation, StockImportBatch, StockImportEvent
+from .bulk_files import MAX_ROWS
 
 BASE = '/api/inventory/bulk-import/'
 
@@ -191,3 +194,89 @@ class StockImportTests(TransactionTestCase):
             ProductVariant.objects.filter(pk=self.variant).update(is_active=False)
         self.assertEqual(self.api.post(editor,payload,format='json',**self.admin).status_code,409)
         self.assertEqual(self.stock(),20)
+
+    def test_all_catalog_pages_approval_templates_and_post(self):
+        # More than both the old search limit and the former 500-SKU batch limit.
+        with tenant_context(self.a):
+            p = Product.objects.get(name='Test Sandals')
+            ProductVariant.objects.bulk_create([
+                ProductVariant(product=p, sku=f'ALL-{i:04d}', cost_price=4000,
+                               wholesale_price=6000, retail_price=7000)
+                for i in range(500)
+            ])
+            ProductVariant.objects.create(product=p, sku='ALL-INACTIVE', cost_price=4000,
+                                          wholesale_price=6000, retail_price=7000, is_active=False)
+        legacy = self.api.get(BASE+'catalog/', **self.admin)
+        self.assertEqual(len(legacy.data), 100)
+        pages = []
+        for page in range(1, 7):
+            resp = self.api.get(BASE+'catalog/', {'page': page}, **self.admin)
+            self.assertEqual(resp.status_code, 200, resp.data)
+            self.assertEqual(resp.data['count'], 501)
+            self.assertEqual(resp.data['page'], page)
+            pages.extend(r['id'] for r in resp.data['results'])
+        self.assertEqual(len(set(pages)), 501)
+        self.assertEqual(self.api.get(BASE+'catalog/?page=0', **self.admin).status_code, 400)
+        all_rows = self.api.get(BASE+'catalog/?all=1', **self.admin)
+        self.assertEqual(all_rows.status_code, 200, all_rows.data)
+        self.assertEqual(all_rows.data['count'], 501)
+        self.assertEqual([r['id'] for r in all_rows.data['results']], pages)
+        filtered = self.api.get(BASE+'catalog/?all=1&search=ALL-', **self.admin)
+        self.assertEqual(filtered.data['count'], 500)
+        self.assertEqual(self.api.get(BASE+'catalog/?all=1', **self.staff).status_code, 403)
+        other = self.login('bulkb.test', 'testadmin')
+        self.assertEqual(self.api.get(BASE+'catalog/?all=1', **other).data['count'], 1)
+        payload = {'location_id': self.location, 'variant_ids': pages}
+        review = self.api.post(BASE+'review/', payload, format='json', **self.admin)
+        self.assertEqual(review.status_code, 200, review.data)
+        self.assertEqual(len(review.data['rows']), 501)
+        batch = self.api.post(BASE+'batches/', {**payload, 'reference': 'ALL-COUNT', 'mode': 'COUNT',
+                              'review_version': review.data['review_version'], 'confirmed': True},
+                              format='json', **self.admin)
+        self.assertEqual(batch.status_code, 201, batch.data)
+        self.assertEqual(batch.data['row_count'], 501)
+        path = BASE+'batches/'+batch.data['id']+'/'
+        response = self.api.get(path+'template/?kind=xlsx', **self.staff)
+        self.assertEqual(response.status_code, 200)
+        wb = load_workbook(BytesIO(response.content))
+        self.assertEqual(wb.active.max_row, 502)
+        self.assertEqual({row[1].value for row in wb.active.iter_rows(min_row=2)}, {r['sku'] for r in all_rows.data['results']})
+        wb.close()
+        response = self.api.get(path+'template/?kind=csv', **self.staff)
+        self.assertEqual(response.status_code, 200)
+        rows = list(csv.reader(StringIO(response.content.decode('utf-8-sig'))))
+        self.assertEqual(len(rows), 502)
+        for row in rows[1:]:
+            row[-1] = '3'
+        out = StringIO(newline='')
+        csv.writer(out).writerows(rows)
+        uploaded = self.api.post(path+'upload/', {'file': SimpleUploadedFile('stock.csv', out.getvalue().encode('utf-8-sig'))},
+                                 format='multipart', **self.staff)
+        self.assertEqual(uploaded.status_code, 200, uploaded.data)
+        self.assertEqual(len(uploaded.data['preview_rows']), 501)
+        self.assertEqual(self.stock(), 20)
+        confirmation = {'preview_version': str(uploaded.data['preview_version']), 'confirmed': True}
+        posted = self.api.post(path+'post/', confirmation, format='json', **self.admin)
+        self.assertEqual(posted.status_code, 200, posted.data)
+        with tenant_context(self.a):
+            self.assertEqual(Stock.objects.filter(location_id=self.location, quantity_on_hand=3).count(), 501)
+        self.assertEqual(self.api.post(path+'post/', confirmation, format='json', **self.admin).status_code, 200)
+        with tenant_context(self.b):
+            self.assertEqual(Stock.objects.get(variant__sku='TEST-1').quantity_on_hand, 20)
+
+    def test_all_catalog_over_limit_never_silently_truncates(self):
+        with tenant_context(self.a):
+            p = Product.objects.get(name='Test Sandals')
+            ProductVariant.objects.bulk_create([
+                ProductVariant(product=p, sku=f'OVER-{i:04d}', cost_price=4000,
+                               wholesale_price=6000, retail_price=7000)
+                for i in range(MAX_ROWS)
+            ])
+        response = self.api.get(BASE+'catalog/?all=1', **self.admin)
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn(str(MAX_ROWS), str(response.data))
+        page = self.api.get(BASE+'catalog/?page=1', **self.admin)
+        self.assertEqual(page.data['count'], MAX_ROWS+1)
+        filtered = self.api.get(BASE+'catalog/?all=1&search=OVER-', **self.admin)
+        self.assertEqual(filtered.status_code, 200, filtered.data)
+        self.assertEqual(filtered.data['count'], MAX_ROWS)

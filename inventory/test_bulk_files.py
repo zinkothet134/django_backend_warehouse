@@ -1,8 +1,9 @@
 """Pure parser tests; can run even without Django or a database."""
 import io
+import csv as csv_module
 import unittest
 from openpyxl import load_workbook
-from .bulk_files import FileProblem, build_template, match_rows, read_table, stock_after
+from .bulk_files import MAX_ROWS, STOCK_MAX_FILE, FileProblem, build_template, match_rows, read_table, stock_after
 
 APPROVED = [
     {'id': 1, 'sku': 'IND-FOO-က', 'product': 'ဖိနပ်', 'variant': 'Size: 40', 'wholesale_price': '8500.00'},
@@ -67,7 +68,7 @@ class BulkFileTests(unittest.TestCase):
             parse(out.getvalue(), 'formula.xlsx')
 
     def test_limits_and_invalid_files(self):
-        for raw,name in [(b'x'*2100000, 'file.csv'), (b'not excel','file.xlsx'), (b'wrong','file.xls'),
+        for raw,name in [(b'x'*(STOCK_MAX_FILE+1), 'file.csv'), (b'not excel','file.xlsx'), (b'wrong','file.xls'),
                          (b'sku,quantity\nA,2\n','file.csv')]:
             with self.subTest(name=name), self.assertRaises(FileProblem):
                 read_table(raw,name)
@@ -84,3 +85,40 @@ class BulkFileTests(unittest.TestCase):
         out = build_template('GRN-1', 'Main', inputs, 'csv').decode('utf-8-sig')
         self.assertIn("'=not-a-formula", out)
         self.assertIn("'+Example", out)
+
+    def test_full_size_excel_and_csv_round_trip(self):
+        approved = [{**APPROVED[0], 'id': i, 'sku': f'ALL-{i:05d}'} for i in range(1, MAX_ROWS+1)]
+        for kind in ('xlsx', 'csv'):
+            with self.subTest(kind=kind):
+                raw = build_template('GRN-1', 'Main', approved, kind)
+                self.assertLessEqual(len(raw), STOCK_MAX_FILE)
+                if kind == 'xlsx':
+                    wb = load_workbook(io.BytesIO(raw))
+                    self.assertEqual(wb.active.max_row, MAX_ROWS+1)
+                    for row in range(2, MAX_ROWS+2):
+                        wb.active.cell(row, 7, 1)
+                    out = io.BytesIO()
+                    wb.save(out); wb.close()
+                    filled = out.getvalue()
+                else:
+                    rows = list(csv_module.reader(io.StringIO(raw.decode('utf-8-sig'))))
+                    self.assertEqual(len(rows), MAX_ROWS+1)
+                    for row in rows[1:]:
+                        row[-1] = '1'
+                    out = io.StringIO(newline='')
+                    csv_module.writer(out).writerows(rows)
+                    filled = out.getvalue().encode('utf-8-sig')
+                records = read_table(filled, 'stock.' + kind)
+                self.assertEqual(len(records), MAX_ROWS)
+                expected = [{'variant_id': i, 'quantity': 1} for i in range(1, MAX_ROWS+1)]
+                self.assertEqual(match_rows(records, approved, 'GRN-1', 'Main', 'RECEIVE'), expected)
+                with self.assertRaises(FileProblem):
+                    match_rows(records[:-1], approved, 'GRN-1', 'Main', 'RECEIVE')
+
+    def test_over_limit_rejected_both_formats(self):
+        raw = csv(''.join(f'GRN-1,SKU-{i},1\n' for i in range(MAX_ROWS+1)))
+        with self.assertRaises(FileProblem):
+            read_table(raw, 'oversize.csv')
+        approved = [{**APPROVED[0], 'id': i, 'sku': f'ALL-{i}'} for i in range(MAX_ROWS+1)]
+        with self.assertRaises(FileProblem):
+            read_table(build_template('GRN-1', 'Main', approved, 'xlsx'), 'oversize.xlsx')

@@ -11,7 +11,10 @@ from openpyxl import Workbook, load_workbook
 
 MAX_FILE = 2 * 1024 * 1024
 MAX_UNPACKED = 12 * 1024 * 1024
-MAX_ROWS = 500
+MAX_ROWS = 2000
+# Preserve the shared 2 MB/12 MB limits for bulk product creation.
+STOCK_MAX_FILE = 8 * 1024 * 1024
+STOCK_MAX_UNPACKED = 32 * 1024 * 1024
 MAX_COLUMNS = 12
 MAX_QTY = 1000000
 MAX_STOCK = 2147483647
@@ -52,12 +55,12 @@ def quantity(value, mode):
     return n
 
 
-def _xlsx_rows(raw, *, max_columns=MAX_COLUMNS, max_rows=MAX_ROWS):
+def _xlsx_rows(raw, *, max_columns=MAX_COLUMNS, max_rows=MAX_ROWS, max_unpacked=MAX_UNPACKED):
     # Bound all decompression and reject unsupported OOXML features before parsing.
     try:
         with zipfile.ZipFile(io.BytesIO(raw)) as archive:
             entries=archive.infolist()
-            if len(entries)>200 or sum(x.file_size for x in entries)>MAX_UNPACKED:
+            if len(entries)>200 or sum(x.file_size for x in entries)>max_unpacked:
                 raise FileProblem('Excel file expands beyond the permitted size.')
             if len({x.filename for x in entries})!=len(entries): raise FileProblem('Excel file contains duplicate archive members.')
             for entry in entries:
@@ -98,12 +101,12 @@ def _xlsx_rows(raw, *, max_columns=MAX_COLUMNS, max_rows=MAX_ROWS):
 
 
 def read_table(raw, filename, require_quantity=True):
-    if not raw or len(raw)>MAX_FILE: raise FileProblem('Upload a file up to 2 MB.')
+    if not raw or len(raw)>STOCK_MAX_FILE: raise FileProblem('Upload a file up to 8 MB.')
     ext=PurePosixPath(filename.lower()).suffix
     if ext=='.csv':
         try: rows=csv.reader(io.StringIO(raw.decode('utf-8-sig'),newline=''),strict=True)
         except UnicodeError: raise FileProblem('CSV must use UTF-8 encoding.') from None
-    elif ext=='.xlsx': rows=_xlsx_rows(raw)
+    elif ext=='.xlsx': rows=_xlsx_rows(raw, max_unpacked=STOCK_MAX_UNPACKED)
     else: raise FileProblem('Use .xlsx or .csv (not .xls or .xlsm).')
     try:
         header=next(rows,None)
@@ -116,7 +119,7 @@ def read_table(raw, filename, require_quantity=True):
             raise FileProblem('Use unique supported headers; Batch_reference, SKU and Quantity are required for stock uploads.')
         result=[]
         for index,row in enumerate(rows,2):
-            if index>MAX_ROWS+1: raise FileProblem('Use no more than 500 data rows per batch.')
+            if index>MAX_ROWS+1: raise FileProblem(f'Use no more than {MAX_ROWS} data rows per batch.')
             try:
                 values=[cell(v) for v in row]
             except FileProblem as e: raise FileProblem(f'Row {index}: {e}') from None
