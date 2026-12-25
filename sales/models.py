@@ -279,3 +279,31 @@ class CartDraft(models.Model):
     completed_order = models.OneToOneField(Order, null=True, blank=True, on_delete=models.PROTECT)
     checkout_hash = models.CharField(max_length=64, blank=True)
     updated_at = models.DateTimeField(auto_now=True)
+
+
+class OpeningBalanceEntry(models.Model):
+    """Append-only pre-POS receivable ledger. Never creates a sale."""
+    customer = models.ForeignKey(Customer, on_delete=models.PROTECT, related_name="opening_balance_entries")
+    kind = models.CharField(max_length=12, choices=[("OPENING", "Opening balance"), ("CORRECTION", "Balance correction"), ("PAYMENT", "Payment received")])
+    delta = models.DecimalField(max_digits=12, decimal_places=2)
+    before = models.DecimalField(max_digits=12, decimal_places=2)
+    after = models.DecimalField(max_digits=12, decimal_places=2)
+    as_of = models.DateField(help_text="Paper balance date or payment date")
+    notes = models.TextField()
+    actor = models.CharField(max_length=255)
+    payment_method = models.CharField(max_length=50, blank=True, default="")
+    reference = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    checkout_order = models.ForeignKey(Order, on_delete=models.PROTECT, null=True, blank=True, related_name="opening_balance_payments")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-id"]
+        verbose_name = "Opening balance entry"
+        verbose_name_plural = "Opening balance history"
+        constraints = [
+            models.CheckConstraint(check=models.Q(before__gte=0, after__gte=0) & models.Q(after=models.F("before") + models.F("delta")) & ~models.Q(delta=0), name="sales_opening_balance_math"),
+            models.CheckConstraint(check=(models.Q(kind="PAYMENT", delta__lt=0) & ~models.Q(payment_method="")) | (models.Q(kind__in=["OPENING", "CORRECTION"], payment_method="", checkout_order__isnull=True)), name="sales_opening_entry_kind"),
+        ]
+
+    def __str__(self):
+        return f"{self.customer_id}: {self.get_kind_display()} ({self.delta})"

@@ -1,0 +1,39 @@
+{% extends "admin/base_site.html" %}
+{% load i18n %}
+{% block breadcrumbs %}
+<div class="breadcrumbs"><a href="{% url 'admin:index' %}">Home</a> &rsaquo; <a href="{{ change_url }}">{{ original.name }}</a> &rsaquo; Opening balance</div>
+{% endblock %}
+{% block content %}
+<div id="content-main">
+  <h2>{{ original.name }}{% if original.phone %} — {{ original.phone }}{% endif %}</h2>
+  <div class="module">
+    <table>
+      <tr><th>Opening balance due / စာရင်းဟောင်း ရရန်ငွေ</th><td><strong>{{ original.opening_balance_due|floatformat:"2g" }} MMK</strong></td></tr>
+      <tr><th>POS sales due / POS အရောင်းမှ ရရန်ငွေ</th><td>{{ original.pos_outstanding_balance|floatformat:"2g" }} MMK</td></tr>
+      <tr><th>Known total due / သိရှိထားသော စုစုပေါင်း ရရန်ငွေ</th><td><strong>{{ original.outstanding_balance|floatformat:"2g" }} MMK</strong></td></tr>
+    </table>
+    {% if original.unverified_order_count %}<p class="errornote">{{ original.unverified_order_count }} POS orders have unverified payments; the total excludes them. အတည်မပြုရသေးသော အရောင်းစာရင်းများ မပါဝင်ပါ။</p>{% endif %}
+  </div>
+  <p>Enter only debt from before POS, not sales already recorded in POS. A balance entry is not a sale, payment or stock movement.</p>
+  <p>POS မသုံးမီ စာအုပ်ဟောင်းမှ ရရန်ငွေကိုသာ ထည့်ပါ။ POS တွင် မှတ်တမ်းတင်ပြီးသား အကြွေးကို ထပ်မထည့်ပါနှင့်။ စာရင်းဟောင်း ထည့်ခြင်းသည် အရောင်း၊ ငွေဝင်၊ ကုန်လက်ကျန် မပြောင်းပါ။</p>
+  <form method="post" novalidate>
+    {% csrf_token %}
+    {{ form.non_field_errors }}
+    {% for hidden in form.hidden_fields %}{{ hidden }}{{ hidden.errors }}{% endfor %}
+    <fieldset class="module aligned">
+      {% for field in form.visible_fields %}
+      <div class="form-row">{{ field.errors }}<div class="flex-container">{{ field.label_tag }}{{ field }}</div>{% if field.help_text %}<div class="help">{{ field.help_text }}</div>{% endif %}</div>
+      {% endfor %}
+    </fieldset>
+    <div class="submit-row"><input type="submit" value="Save balance record / သိမ်းဆည်းရန်" class="default"><a href="{{ reload_url }}">Reload / ပြန်စစ်ရန်</a> &nbsp; <a href="{{ change_url }}">Back to customer</a></div>
+  </form>
+  <h2>Recent history / ပြင်ဆင်မှုမှတ်တမ်း</h2>
+  <p><a href="{{ history_url }}">All history / မှတ်တမ်းအားလုံး</a> (latest 100 below)</p>
+  <div class="module" style="overflow-x:auto">
+    <table>
+      <thead><tr><th>Action</th><th>As of</th><th>Before</th><th>Change</th><th>After</th><th>Method</th><th>Reference / reason</th><th>By</th><th>Recorded</th></tr></thead>
+      <tbody>{% for entry in entries %}<tr><td>{{ entry.get_kind_display }}</td><td>{{ entry.as_of }}</td><td>{{ entry.before }}</td><td>{{ entry.delta }}</td><td>{{ entry.after }}</td><td>{{ entry.payment_method|default:"—" }}</td><td>{{ entry.notes }}</td><td>{{ entry.actor }}</td><td>{{ entry.created_at }}</td></tr>{% empty %}<tr><td colspan="9">No opening balance records yet.</td></tr>{% endfor %}</tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

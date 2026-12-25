@@ -52,12 +52,16 @@ def receipt_html(p, *, width=WIDTH):
                             ('Paid for this sale', 'ယခုအရောင်းအတွက် ပေးငွေ', 'sale_paid'),
                             ('Paid towards previous debts', 'ယခင်အကြွေး ဆပ်ငွေ', 'old_debt_paid')]:
             payment += f'<div>{label(en,my)}: {amount(debt_payment[key])}</div>'
+        if Decimal(str(debt_payment.get("opening_balance_paid", 0))) > 0:
+            payment += f'<small>{label("Opening balance paid", "စာရင်းဟောင်း အကြွေးဆပ်ငွေ")}: {amount(debt_payment["opening_balance_paid"])}</small><br>'
         for row in debt_payment.get('allocations', []):
             payment += f'<small>#{esc(row["order_id"])}: {amount(row["amount"])}</small><br>'
     account = p.get('account_balance') if p.get('include_customer_balance', True) is True else None
     if account and account.get('status') != 'unlinked':
         payment += '<hr><div><strong>' + label('Customer account (live)', 'ဖောက်သည်၏ အကြွေးစာရင်း') + '</strong></div>'
-        for en, my, key in [('Previous orders due', 'ယခင်အကြွေးကျန်ငွေ', 'previous_due'),
+        if Decimal(str(account.get("opening_due") or 0)) > 0:
+            payment += f'<div>{label("Opening balance due", "စာရင်းဟောင်း ရရန်ကျန်ငွေ")}: {amount(account["opening_due"])}</div>'
+        for en, my, key in [('Previous orders due', 'ယခင်အရောင်း ကျန်ငွေ', 'previous_sales_due' if 'previous_sales_due' in account else 'previous_due'),
                             ('This order due', 'ယခုအရောင်းကျန်ငွေ', 'current_due'),
                             ('Later orders due', 'နောက်ပိုင်းအရောင်းကျန်ငွေ', 'newer_due')]:
             v = account.get(key)

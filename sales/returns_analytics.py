@@ -11,7 +11,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from purchasing.models import SupplierPayment, PurchaseOrderItem, SupplierReturnDispatch, SupplierReplacementReceipt, SupplierClaimSettlement
-from .models import Order, OrderItem, OrderPayment, CustomerReturn, ProductExchange, ProductExchangeLine, CustomerReturnSettlement
+from .models import Order, OrderItem, OrderPayment, CustomerReturn, ProductExchange, ProductExchangeLine, CustomerReturnSettlement, OpeningBalanceEntry
 
 
 class AnalyticsFilters(serializers.Serializer):
@@ -105,6 +105,8 @@ def extended_financials(dates):
     replacement_cost = extended(ProductExchangeLine.objects.filter(exchange__in=exchanges),'replacement_unit_cost')
     net_cost = sold_cost - restock_cost + replacement_cost
     customer_receipts = total(within(OrderPayment.objects.filter(order__status='COMPLETED',order__payment_status__in=['UNPAID','PARTIAL','PAID']), 'created_at', dates),'amount')
+    opening_receipts = -total(within(OpeningBalanceEntry.objects.filter(kind='PAYMENT'), 'created_at', dates), 'delta')
+    customer_receipts += opening_receipts
     customer_refunds = total(settlements,'refund_amount') + total(exchanges,'refund_amount')
     # Opening records are reconciliation entries, not cash actually paid in this period.
     supplier_payments = SupplierPayment.objects.filter(is_opening_record=False,purchase_order__payment_tracking_verified=True)
@@ -119,7 +121,7 @@ def extended_financials(dates):
     result = dict(gross_sales=gross, upgrade_payments=extra, cheaper_exchange_allowances=cheaper,
         exceptional_return_allowances=allowances, net_sales=net_sales, original_sales_cost=sold_cost,
         resalable_return_cost=restock_cost, replacement_cost=replacement_cost, estimated_customer_stock_cost=net_cost,
-        estimated_margin_before_supplier_recovery=net_sales-net_cost, customer_payment_receipts=customer_receipts,
+        estimated_margin_before_supplier_recovery=net_sales-net_cost, customer_payment_receipts=customer_receipts, opening_balance_receipts=opening_receipts,
         customer_refunds=customer_refunds, customer_net_receipts=customer_receipts+extra-customer_refunds,
         supplier_payments=supplier_paid, supplier_refunds=supplier_refunds,
         recorded_trade_cash_flow=customer_receipts+extra-customer_refunds-supplier_paid+supplier_refunds,

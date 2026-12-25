@@ -1,5 +1,6 @@
 from django.contrib import admin
 from .models import Customer, Order, OrderItem, OrderPayment
+from .opening_admin import CustomerOpeningAdminMixin
 
 
 class OrderItemInline(admin.TabularInline):
@@ -76,8 +77,8 @@ class OrderPaymentAdmin(admin.ModelAdmin):
 
 
 @admin.register(Customer)
-class CustomerAdmin(admin.ModelAdmin):
-    list_display = ("id", "name", "email", "phone", "created_at")
+class CustomerAdmin(CustomerOpeningAdminMixin, admin.ModelAdmin):
+    list_display = ("id", "name", "email", "phone", "opening_balance_amount", "pos_due_amount", "total_due_amount", "created_at")
     search_fields = ("name", "email", "phone")
 
 

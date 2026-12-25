@@ -24,6 +24,7 @@ from .serializers import (
     OrderPaymentSerializer, CollectPaymentSerializer,
 )
 from .pagination import StandardResultsSetPagination
+from .opening_balance import with_customer_balances
 
 # ==========================================
 # 1. STANDARD VIEWSETS (For your router)
@@ -141,46 +142,13 @@ class CustomerViewSet(viewsets.ModelViewSet):
     search_fields = ["name", "email", "phone"]
 
     def get_queryset(self):
+        return with_customer_balances(Customer.objects.all()).order_by("-id")
 
-        completed_orders = Q(order__status="COMPLETED")
-
-        return (
-
-            Customer.objects.annotate(
-
-                total_orders=Count(
-
-                    "order",
-
-                    filter=completed_orders,
-
-                    distinct=True,
-
-                ),
-
-                total_spent=Coalesce(
-                    Sum("order__total_amount", filter=completed_orders),
-                    Value(Decimal("0.00"), output_field=DecimalField(max_digits=12, decimal_places=2)),
-                ),
-                outstanding_balance=Coalesce(
-                    Sum(
-                        ExpressionWrapper(
-                            F("order__total_amount") - F("order__return_allowance") - F("order__amount_paid") + F("order__refund_paid"),
-                            output_field=DecimalField(max_digits=12, decimal_places=2),
-                        ),
-                        filter=Q(
-                            order__status="COMPLETED",
-                            order__payment_status__in=["UNPAID", "PARTIAL"],
-                        ),
-                    ),
-                    Value(Decimal("0.00"), output_field=DecimalField(max_digits=12, decimal_places=2)),
-                ),
-
-            )
-
-            .order_by( "-id")
-
-        )
+    def perform_destroy(self, instance):
+        if instance.opening_balance_entries.exists():
+            from rest_framework.exceptions import ValidationError
+            raise ValidationError("Customers with opening balance history cannot be deleted.")
+        super().perform_destroy(instance)
 
 
 class DashboardAnalyticsView(APIView):

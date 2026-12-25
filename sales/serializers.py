@@ -2,6 +2,7 @@ from decimal import Decimal
 from django.db.models import Q
 
 from django.db import transaction
+from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
 
@@ -182,7 +183,7 @@ class OrderSerializer(serializers.ModelSerializer):
         if received > total:
             if not apply_excess:
                 raise serializers.ValidationError({"amount_paid": "Select payment of earlier debts to receive more than the sale total."})
-            debt_plan = validated_plan(received - total, old_orders)
+            debt_plan = validated_plan(received - total, old_orders, opening_customer=customer)
         elif apply_excess:
             raise serializers.ValidationError({"amount_paid": "No excess remains to pay old debts. Review the current sale total."})
         paid = min(received, total)
@@ -255,8 +256,11 @@ class OrderSerializer(serializers.ModelSerializer):
                 received_by=str(request.user) if request else (order.cashier or ""),
                 source="CHECKOUT",
             )
-        settle_old_debts(order, debt_plan, debt_reference,
-                         str(request.user) if request else (order.cashier or ""), payment_notes)
+        try:
+            settle_old_debts(order, debt_plan, debt_reference,
+                             str(request.user) if request else (order.cashier or ""), payment_notes)
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError({"amount_paid": exc.messages}) from exc
         return order
 
 
@@ -265,13 +269,15 @@ class CustomerSerializer(serializers.ModelSerializer):
     total_spent = serializers.DecimalField(
         max_digits=12, decimal_places=2, read_only=True,
     )
-    outstanding_balance = serializers.DecimalField(
-        max_digits=12, decimal_places=2, read_only=True,
-    )
+    outstanding_balance = serializers.DecimalField(max_digits=16, decimal_places=2, read_only=True)
+    opening_balance_due = serializers.DecimalField(max_digits=16, decimal_places=2, read_only=True)
+    pos_outstanding_balance = serializers.DecimalField(max_digits=16, decimal_places=2, read_only=True)
+    unverified_order_count = serializers.IntegerField(read_only=True)
 
     class Meta:
         model = Customer
         fields = [
             "id", "name", "email", "phone", "address",
-            "total_orders", "total_spent", "outstanding_balance", "created_at",
+            "total_orders", "total_spent", "outstanding_balance", "opening_balance_due",
+            "pos_outstanding_balance", "unverified_order_count", "created_at",
         ]
