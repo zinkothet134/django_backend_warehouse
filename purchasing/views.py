@@ -58,7 +58,7 @@ class PurchaseOrderViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated]
     queryset = (
         PurchaseOrder.objects.select_related("supplier", "receipt_record")
-        .prefetch_related("items__product_variant", "items__customer_return_dispatches", "payments", "claim_settlements", "return_requests__purchase_order_item", "return_requests__dispatch")
+        .prefetch_related("items__product_variant__product", "items__customer_return_dispatches", "payments", "claim_settlements", "return_requests__purchase_order_item", "return_requests__dispatch")
         .all().order_by("-order_date")
     )
     serializer_class = PurchaseOrderSerializer

@@ -28,6 +28,7 @@ class SupplierSerializer(serializers.ModelSerializer):
 
 class PurchaseOrderItemSerializer(serializers.ModelSerializer):
     variant_sku = serializers.CharField(source="product_variant.sku", read_only=True)
+    product_name = serializers.CharField(source="product_variant.product.name", read_only=True)
     purchase_order = serializers.PrimaryKeyRelatedField(read_only=True)
     id = serializers.IntegerField(required=False)
     quantity = serializers.IntegerField(min_value=1)
@@ -41,7 +42,7 @@ class PurchaseOrderItemSerializer(serializers.ModelSerializer):
     class Meta:
         model = PurchaseOrderItem
         fields = [
-            "id", "purchase_order", "product_variant", "variant_sku",
+            "id", "purchase_order", "product_variant", "variant_sku", "product_name",
             "quantity", "unit_cost", "line_total",
         ]
 
