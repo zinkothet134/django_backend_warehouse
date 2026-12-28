@@ -4,7 +4,14 @@ from .models import (
     SupplierPayment, SupplierReturnRequest, SupplierReturnDispatch,
 )
 
-admin.site.register(Supplier)
+from .opening_admin import SupplierOpeningAdminMixin
+
+
+@admin.register(Supplier)
+class SupplierAdmin(SupplierOpeningAdminMixin, admin.ModelAdmin):
+    list_display = ("name", "phone", "opening_balance_amount", "po_due_amount", "total_due_amount")
+    search_fields = ("name", "phone", "email")
+
 admin.site.register(PurchaseOrder)
 admin.site.register(PurchaseOrderItem)
 

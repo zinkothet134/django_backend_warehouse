@@ -10,7 +10,7 @@ from rest_framework.views import APIView
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
-from purchasing.models import SupplierPayment, PurchaseOrderItem, SupplierReturnDispatch, SupplierReplacementReceipt, SupplierClaimSettlement
+from purchasing.models import SupplierOpeningBalanceEntry, SupplierPayment, PurchaseOrderItem, SupplierReturnDispatch, SupplierReplacementReceipt, SupplierClaimSettlement
 from .models import Order, OrderItem, OrderPayment, CustomerReturn, ProductExchange, ProductExchangeLine, CustomerReturnSettlement, OpeningBalanceEntry
 
 
@@ -112,7 +112,11 @@ def extended_financials(dates):
     supplier_payments = SupplierPayment.objects.filter(is_opening_record=False,purchase_order__payment_tracking_verified=True)
     if 'start' in dates: supplier_payments = supplier_payments.filter(paid_on__gte=dates['start'])
     if 'end' in dates: supplier_payments = supplier_payments.filter(paid_on__lte=dates['end'])
-    supplier_paid = total(supplier_payments,'amount')
+    supplier_opening_payments = SupplierOpeningBalanceEntry.objects.filter(kind='PAYMENT')
+    if 'start' in dates: supplier_opening_payments = supplier_opening_payments.filter(as_of__gte=dates['start'])
+    if 'end' in dates: supplier_opening_payments = supplier_opening_payments.filter(as_of__lte=dates['end'])
+    opening_supplier_paid = -total(supplier_opening_payments, 'delta')
+    supplier_paid = total(supplier_payments,'amount') + opening_supplier_paid
     supplier_refunds = total(claims,'refund')
     received_po_items = within(PurchaseOrderItem.objects.filter(purchase_order__status='RECEIVED'), 'purchase_order__order_date', dates)
     purchases = extended(received_po_items,'unit_cost')
@@ -123,7 +127,7 @@ def extended_financials(dates):
         resalable_return_cost=restock_cost, replacement_cost=replacement_cost, estimated_customer_stock_cost=net_cost,
         estimated_margin_before_supplier_recovery=net_sales-net_cost, customer_payment_receipts=customer_receipts, opening_balance_receipts=opening_receipts,
         customer_refunds=customer_refunds, customer_net_receipts=customer_receipts+extra-customer_refunds,
-        supplier_payments=supplier_paid, supplier_refunds=supplier_refunds,
+        supplier_payments=supplier_paid, supplier_opening_balance_payments=opening_supplier_paid, supplier_refunds=supplier_refunds,
         recorded_trade_cash_flow=customer_receipts+extra-customer_refunds-supplier_paid+supplier_refunds,
         received_po_value_by_order_date=purchases, supplier_allowances=supplier_allowance,
         purchase_activity_less_supplier_allowances=purchases-supplier_allowance,

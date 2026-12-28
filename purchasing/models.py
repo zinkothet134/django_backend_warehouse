@@ -293,3 +293,33 @@ class PurchaseOrderReceipt(models.Model):
     notes = models.TextField(blank=True)
     recorded_by = models.CharField(max_length=255)
     received_at = models.DateTimeField(auto_now_add=True)
+
+
+class SupplierOpeningBalanceEntry(models.Model):
+    """Append-only legacy payable changes, never a purchase or a stock movement."""
+    KIND_CHOICES = [
+        ("OPENING", "Opening payable"),
+        ("CORRECTION", "Correction"),
+        ("PAYMENT", "Actual payment to supplier"),
+    ]
+    supplier = models.ForeignKey(Supplier, on_delete=models.PROTECT, related_name="opening_entries")
+    kind = models.CharField(max_length=12, choices=KIND_CHOICES)
+    before = models.DecimalField(max_digits=12, decimal_places=2)
+    delta = models.DecimalField(max_digits=12, decimal_places=2)
+    after = models.DecimalField(max_digits=12, decimal_places=2)
+    as_of = models.DateField()
+    notes = models.TextField()
+    actor = models.CharField(max_length=255)
+    reference = models.UUIDField(unique=True, editable=False)
+    payment_method = models.CharField(max_length=12, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-id"]
+        constraints = [
+            models.CheckConstraint(check=models.Q(before__gte=0, after__gte=0, after=models.F("before")+models.F("delta")) & ~models.Q(delta=0), name="supplier_opening_valid_delta"),
+            models.CheckConstraint(check=(models.Q(kind="PAYMENT", delta__lt=0, payment_method__in=["CASH", "BANK", "KPAY", "AYA_PAY", "CARD", "OTHER"]) | models.Q(kind__in=["OPENING", "CORRECTION"], payment_method="")), name="supplier_opening_valid_kind"),
+        ]
+
+    def __str__(self):
+        return f"{self.supplier} - {self.kind} #{self.pk}"

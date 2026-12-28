@@ -21,6 +21,37 @@ def is_business_admin(user):
 
 
 class SupplierSerializer(serializers.ModelSerializer):
+    # Explicit derived fields are read-only; changing the supplier must never
+    # silently edit payable history.
+    opening_balance_due = serializers.SerializerMethodField()
+    po_balance_due = serializers.SerializerMethodField()
+    total_payable = serializers.SerializerMethodField()
+    unverified_po_count = serializers.SerializerMethodField()
+    can_manage_opening_balance = serializers.SerializerMethodField()
+
+    def _balances(self, obj):
+        from .opening_balance import balances
+        if not hasattr(obj, "_supplier_balance_snapshot"):
+            obj._supplier_balance_snapshot = balances(obj)
+        return obj._supplier_balance_snapshot
+
+    def get_opening_balance_due(self, obj):
+        return format(self._balances(obj)[0], ".2f")
+
+    def get_po_balance_due(self, obj):
+        return format(self._balances(obj)[1], ".2f")
+
+    def get_total_payable(self, obj):
+        return format(self._balances(obj)[2], ".2f")
+
+    def get_unverified_po_count(self, obj):
+        return self._balances(obj)[3]
+
+    def get_can_manage_opening_balance(self, obj):
+        from .opening_balance import can_manage
+        request = self.context.get("request")
+        return bool(request and can_manage(request.user))
+
     class Meta:
         model = Supplier
         fields = "__all__"

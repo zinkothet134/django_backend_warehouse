@@ -1,0 +1,30 @@
+{% extends "admin/base_site.html" %}
+{% load i18n %}
+{% block breadcrumbs %}
+<div class="breadcrumbs"><a href="{% url 'admin:index' %}">{% translate 'Home' %}</a> &rsaquo; <a href="{{ change_url }}">{{ original }}</a> &rsaquo; {{ title }}</div>
+{% endblock %}
+{% block content %}
+<div id="content-main">
+  <h2>{{ original }}</h2>
+  <p>စာရင်းဟောင်း ပေးရန်ငွေ (Opening payable): <strong>{{ opening|floatformat:2 }} MMK</strong></p>
+  <p>POS ကုန်မှာစာ ပေးရန်ငွေ (Verified PO payable): <strong>{{ po_due|floatformat:2 }} MMK</strong></p>
+  <p>စုစုပေါင်း ပေးရန်ကျန်ငွေ (Known total): <strong>{{ total_payable|floatformat:2 }} MMK</strong></p>
+  {% if unknown %}<p class="errornote">{{ unknown }} unverified POs excluded. မစစ်ဆေးရသေးသော PO များ မပါဝင်ပါ။</p>{% endif %}
+  <p>စာရင်းဟောင်းတွင် ယခင်က ပေးချေပြီးသောငွေများ နုတ်ပြီး ကျန်ငွေသာ ထည့်ပါ။ POS ထဲမှာ ပါပြီးသား PO အကြွေး မထည့်ပါနှင့်။</p>
+  <p>Opening/correction entries do not create stock, purchases or cash payments. Record payments against this old balance only; continue paying individual POS POs on their own screens.</p>
+  <form method="post" novalidate>
+    {% csrf_token %}
+    {{ form.as_p }}
+    <div class="submit-row"><input type="submit" value="Save verified entry / အတည်ပြုမှတ်တမ်းတင်ရန်" class="default"><a href="{{ reload_url }}">Reload balance</a> · <a href="{{ change_url }}">Back to supplier</a></div>
+  </form>
+  <h2>History / မှတ်တမ်း</h2>
+  <div style="overflow-x:auto">
+  <table>
+    <thead><tr><th>Date</th><th>Action</th><th>Before</th><th>Change</th><th>Remaining</th><th>Method</th><th>Reference / notes</th><th>Recorded by</th></tr></thead>
+    <tbody>{% for entry in entries %}
+      <tr><td>{{ entry.as_of }}</td><td>{{ entry.get_kind_display }}</td><td>{{ entry.before }}</td><td>{{ entry.delta }}</td><td>{{ entry.after }}</td><td>{{ entry.payment_method|default:"—" }}</td><td>{{ entry.notes }}</td><td>{{ entry.actor }} · {{ entry.created_at }}</td></tr>
+    {% empty %}<tr><td colspan="8">No entries yet.</td></tr>{% endfor %}</tbody>
+  </table>
+  </div><p><a href="{{ history_url }}">Full history</a></p>
+</div>
+{% endblock %}

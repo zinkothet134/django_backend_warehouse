@@ -22,6 +22,7 @@ from .models import (
 )
 from inventory.models import Stock
 from .pagination import SupplierPagination
+from .opening_balance import with_opening_balances
 from .serializers import (
     SupplierSerializer, PurchaseOrderSerializer, SupplierPaymentSerializer,
     SupplierReturnRequestSerializer, SupplierReturnDispatchSerializer,
@@ -40,6 +41,10 @@ class SupplierViewSet(viewsets.ModelViewSet):
     queryset = Supplier.objects.all().order_by("-created_at")
     serializer_class = SupplierSerializer
     pagination_class = SupplierPagination
+
+    def get_queryset(self):
+        return with_opening_balances(super().get_queryset())
+
     filter_backends = [filters.SearchFilter]
     search_fields = ["name", "contact_name", "email"]
 
@@ -49,7 +54,7 @@ class SupplierViewSet(viewsets.ModelViewSet):
             return super().destroy(request, *args, **kwargs)
         except ProtectedError:
             return Response(
-                {"detail": "Cannot delete a supplier with existing purchase orders."},
+                {"detail": "Cannot delete a supplier with purchase or opening balance history."},
                 status=status.HTTP_409_CONFLICT,
             )
 
