@@ -18,8 +18,9 @@ from rest_framework.permissions import BasePermission
 from rest_framework.response import Response
 
 from products.models import Product, ProductVariant
+from products.pack_sizes import PACK_SIZES
 from .models import Stock, WarehouseLocation, StockImportBatch as Batch, StockImportEvent
-from .bulk_files import STOCK_MAX_FILE, MAX_ROWS, FileProblem, build_template, match_rows, read_table, stock_after
+from .bulk_files import STOCK_MAX_FILE, MAX_ROWS, FileProblem, build_template, match_rows, read_table, stock_after, PACK_HEADER
 
 
 class Conflict(APIException):
@@ -68,14 +69,14 @@ def snapshot(v):
     return {'id': v.pk, 'sku': v.sku, 'product_id': v.product_id,
             'product': v.product.name, 'variant': ', '.join(attrs) or 'Standard',
             'cost_price': str(v.cost_price), 'retail_price': str(v.retail_price),
-            'wholesale_price': str(v.wholesale_price)}
+            'wholesale_price': str(v.wholesale_price), PACK_HEADER: v.online_wholesale_pack_size}
 
 
 def catalog_qs():
     return ProductVariant.objects.filter(is_active=True, product__is_active=True)
 
 
-def state(location_id, ids, lock=False):
+def state(location_id, ids, lock=False, legacy=False):
     lqs = WarehouseLocation.objects.all()
     if lock:
         lqs = lqs.select_for_update()
@@ -91,6 +92,9 @@ def state(location_id, ids, lock=False):
     if len(variants) != len(ids):
         raise Conflict('One or more SKUs are missing or inactive. Review the catalog again.')
     rows = [snapshot(v) for v in variants]
+    if legacy:
+        for row in rows:
+            row.pop(PACK_HEADER)
     if any(v.cost_price < 0 or v.retail_price < 0 or v.wholesale_price < 0 for v in variants):
         invalid('Negative prices are not allowed.')
     if any(len(str(x[k])) > 500 for x in rows for k in ('product', 'variant')):
@@ -128,7 +132,8 @@ def rows_for_user(rows, request):
 def can_post(batch, request):
     return batch.status == Batch.Status.STAGED and (
         request.user.role == 'ADMIN' or
-        (batch.mode == Batch.Mode.RECEIVE and batch.uploaded_by_id == str(request.user.pk)))
+        (batch.mode == Batch.Mode.RECEIVE and batch.uploaded_by_id == str(request.user.pk)
+         and not any('pack_after' in row for row in batch.preview_rows)))
 
 
 def serialize(batch, request, detail=False):
@@ -153,9 +158,10 @@ def serialize(batch, request, detail=False):
 
 
 def assert_catalog(batch):
-    _, _, version = state(batch.location['id'], [r['id'] for r in batch.approved_rows], lock=True)
+    legacy = all(PACK_HEADER not in r for r in batch.approved_rows)
+    _, _, version = state(batch.location['id'], [r['id'] for r in batch.approved_rows], lock=True, legacy=legacy)
     if version != batch.approval_version:
-        raise Conflict('Approved catalog, prices, or warehouse changed. Admin must cancel this batch and approve a new reference.')
+        raise Conflict('Approved catalog, prices, bundle sizes, or warehouse changed. Admin must cancel this batch and approve a new reference.')
 
 
 def get_batch(batch_id, lock=False):
@@ -260,6 +266,52 @@ def update_catalog_prices(request, variant_id):
 
 @api_view(['POST'])
 @permission_classes([ImportPermission])
+@transaction.atomic
+def update_bundle_sizes(request):
+    """Admin-only all-or-nothing edit for selected active SKUs, not inventory."""
+    admin(request)
+    data = request.data
+    if (not isinstance(data, dict) or set(data) != {'confirmed', 'pack_size', 'rows'}
+            or data['confirmed'] is not True):
+        invalid('Confirm the bundle change and provide the selected SKUs.')
+    size = data['pack_size']
+    if type(size) is not int or size not in PACK_SIZES:
+        invalid('Bundle size must be 0 or a whole number from 3 to 10.')
+    rows = data['rows']
+    if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_ROWS:
+        invalid(f'Choose 1–{MAX_ROWS} SKUs.')
+    expected = {}
+    for row in rows:
+        if (not isinstance(row, dict) or set(row) != {'id', 'expected_sku', 'expected_pack_size'}
+                or not isinstance(row['expected_sku'], str) or not 1 <= len(row['expected_sku']) <= 50
+                or type(row['expected_pack_size']) is not int or row['expected_pack_size'] not in PACK_SIZES):
+            invalid('Provide the original SKU and bundle size for every selected row.')
+        pk = positive_id(row['id'])
+        if pk in expected:
+            invalid('Duplicate SKU.')
+        expected[pk] = row
+    product_ids = set(ProductVariant.objects.filter(pk__in=expected).values_list('product_id', flat=True))
+    locked_products = list(Product.objects.filter(pk__in=product_ids, is_active=True)
+                           .order_by('pk').select_for_update())
+    variants = list(ProductVariant.objects.filter(pk__in=expected, is_active=True,
+                    product_id__in=[p.pk for p in locked_products]).order_by('pk').select_for_update())
+    if len(variants) != len(expected) or any(
+        v.sku != expected[v.pk]['expected_sku'] or
+        v.online_wholesale_pack_size != expected[v.pk]['expected_pack_size'] for v in variants
+    ):
+        raise Conflict('One or more selected SKUs or bundle sizes changed. Refresh before editing.')
+    changed = [v for v in variants if v.online_wholesale_pack_size != size]
+    for v in changed:
+        v.online_wholesale_pack_size = size
+    if changed:
+        ProductVariant.objects.bulk_update(changed, ['online_wholesale_pack_size'], batch_size=250)
+    return Response({'rows': [snapshot(v) for v in catalog_qs().filter(pk__in=expected)
+                    .order_by('pk').select_related('product').prefetch_related('attribute_values__attribute')],
+                     'changed': len(changed)})
+
+
+@api_view(['POST'])
+@permission_classes([ImportPermission])
 def review(request):
     admin(request)
     loc, rows, version = state(positive_id(request.data.get('location_id')), selected_ids(request.data))
@@ -341,6 +393,8 @@ def upload(request, batch_id):
         selected = match_rows(read_table(raw, file.name), b.approved_rows, b.reference, b.location['name'], b.mode)
     except FileProblem as e:
         invalid(str(e))
+    if any('pack_after' in row for row in selected):
+        admin(request)
     assert_catalog(b)
     stock = {s.variant_id: s for s in Stock.objects.filter(location_id=b.location['id'],
                                                         variant_id__in=[r['variant_id'] for r in selected])}
@@ -380,7 +434,7 @@ def post_stock(request, batch_id):
     if b.status == Batch.Status.POSTED:
         return Response(serialize(b, request, True))  # Safe retry, no second inventory write.
     if not can_post(b, request):
-        raise PermissionDenied('Only the receipt uploader or admin may post receipts; an admin must approve physical counts.')
+        raise PermissionDenied('Only the receipt uploader or admin may post receipts; an admin must approve physical counts and bundle edits.')
     assert_catalog(b)
     rows = sorted(b.preview_rows, key=lambda x: x['variant_id'])
     stock = {s.variant_id: s for s in Stock.objects.select_for_update().filter(
@@ -402,6 +456,14 @@ def post_stock(request, batch_id):
         s.last_updated = updated_at
     Stock.objects.bulk_update([s for s, _ in changes],
                               ['quantity_on_hand', 'last_updated'], batch_size=250)
+    # The catalog rows were locked and revalidated by assert_catalog above.
+    # Apply bundle metadata in the same transaction as inventory and audit.
+    pack_groups = {}
+    for row in rows:
+        if 'pack_after' in row:
+            pack_groups.setdefault(row['pack_after'], []).append(row['variant_id'])
+    for size, variant_ids in pack_groups.items():
+        ProductVariant.objects.filter(pk__in=variant_ids).update(online_wholesale_pack_size=size)
     b.status = Batch.Status.POSTED
     b.posted_by = actor(request)
     b.posted_at = timezone.now()

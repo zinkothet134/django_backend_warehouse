@@ -247,7 +247,7 @@ class StockImportTests(TransactionTestCase):
         rows = list(csv.reader(StringIO(response.content.decode('utf-8-sig'))))
         self.assertEqual(len(rows), 502)
         for row in rows[1:]:
-            row[-1] = '3'
+            row[rows[0].index('quantity')] = '3'
         out = StringIO(newline='')
         csv.writer(out).writerows(rows)
         uploaded = self.api.post(path+'upload/', {'file': SimpleUploadedFile('stock.csv', out.getvalue().encode('utf-8-sig'))},
@@ -280,3 +280,91 @@ class StockImportTests(TransactionTestCase):
         filtered = self.api.get(BASE+'catalog/?all=1&search=OVER-', **self.admin)
         self.assertEqual(filtered.status_code, 200, filtered.data)
         self.assertEqual(filtered.data['count'], MAX_ROWS)
+
+    def test_bundle_edit_bulk_admin_only_all_or_nothing(self):
+        path = self.approve('PACK-OLD', 'RECEIVE')
+        with tenant_context(self.a):
+            p = Product.objects.get(name='Test Sandals')
+            second = ProductVariant.objects.create(product=p, sku='TEST-2', cost_price=4000,
+                                                    wholesale_price=6000, retail_price=7000).pk
+        rows = [{'id': self.variant, 'expected_sku':'TEST-1', 'expected_pack_size':0},
+                {'id': second, 'expected_sku':'TEST-2', 'expected_pack_size':0}]
+        url = BASE+'catalog/bundle-sizes/'
+        payload = {'confirmed':True, 'pack_size':10, 'rows':rows}
+        for auth in (self.staff,self.cashier):
+            self.assertEqual(self.api.post(url,payload,format='json',**auth).status_code,403)
+        for size in (1,2,11,3.5,'7',True):
+            self.assertEqual(self.api.post(url,{**payload,'pack_size':size},format='json',**self.admin).status_code,400)
+        stale = [rows[0],{**rows[1],'expected_pack_size':4}]
+        self.assertEqual(self.api.post(url,{**payload,'rows':stale},format='json',**self.admin).status_code,409)
+        with tenant_context(self.a):
+            self.assertEqual(ProductVariant.objects.get(pk=self.variant).online_wholesale_pack_size,0)
+        result = self.api.post(url,payload,format='json',**self.admin)
+        self.assertEqual(result.status_code,200,result.data)
+        self.assertEqual(result.data['changed'],2)
+        self.assertEqual({r['online_wholesale_pack_size'] for r in result.data['rows']},{10})
+        self.assertEqual(self.stock(),20)
+        self.assertEqual(self.api.post(url,payload,format='json',**self.admin).status_code,409)
+        self.assertEqual(self.upload(path,'PACK-OLD',5).status_code,409)
+        with tenant_context(self.a):
+            v = ProductVariant.objects.get(pk=self.variant)
+            self.assertEqual(str(v.wholesale_price),'6000.00')
+        with tenant_context(self.b):
+            self.assertEqual(ProductVariant.objects.get(sku='TEST-1').online_wholesale_pack_size,0)
+
+    def test_stock_and_bundle_preview_requires_admin_and_posts_once(self):
+        path = self.approve('PACK-RECEIVE','RECEIVE')
+        raw = b'batch_reference,sku,quantity,online_wholesale_pack_size\nPACK-RECEIVE,TEST-1,13,7\n'
+        def upload(auth):
+            return self.api.post(path+'upload/',{'file':SimpleUploadedFile('stock.csv',raw)},
+                                 format='multipart',**auth)
+        self.assertEqual(upload(self.staff).status_code,403)
+        staged = upload(self.admin)
+        self.assertEqual(staged.status_code,200,staged.data)
+        self.assertEqual(staged.data['preview_rows'][0]['pack_after'],7)
+        self.assertEqual(staged.data['preview_rows'][0]['after'],33)
+        self.assertEqual(self.stock(),20)
+        with tenant_context(self.a):
+            self.assertEqual(ProductVariant.objects.get(pk=self.variant).online_wholesale_pack_size,0)
+        payload = {'preview_version':str(staged.data['preview_version']),'confirmed':True}
+        self.assertEqual(self.api.post(path+'post/',payload,format='json',**self.staff).status_code,403)
+        self.assertEqual(self.api.post(path+'post/',payload,format='json',**self.admin).status_code,200)
+        self.assertEqual(self.api.post(path+'post/',payload,format='json',**self.admin).status_code,200)
+        self.assertEqual(self.stock(),33)
+        with tenant_context(self.a):
+            v = ProductVariant.objects.get(pk=self.variant)
+            self.assertEqual(v.online_wholesale_pack_size,7)
+            self.assertEqual(str(v.wholesale_price),'6000.00')
+            self.assertEqual(StockImportEvent.objects.get(action='POSTED').details['rows'][0]['pack_after'],7)
+
+    def test_stale_pack_preview_never_updates_inventory_or_bundle(self):
+        path = self.approve('PACK-STALE','RECEIVE')
+        raw = b'batch_reference,sku,quantity,online_wholesale_pack_size\nPACK-STALE,TEST-1,6,9\n'
+        staged = self.api.post(path+'upload/',{'file':SimpleUploadedFile('stock.csv',raw)},
+                               format='multipart',**self.admin)
+        self.assertEqual(staged.status_code,200,staged.data)
+        with tenant_context(self.a):
+            ProductVariant.objects.filter(pk=self.variant).update(online_wholesale_pack_size=8)
+        result = self.api.post(path+'post/',{'preview_version':str(staged.data['preview_version']),
+                               'confirmed':True},format='json',**self.admin)
+        self.assertEqual(result.status_code,409)
+        self.assertEqual(self.stock(),20)
+        with tenant_context(self.a):
+            self.assertEqual(ProductVariant.objects.get(pk=self.variant).online_wholesale_pack_size,8)
+
+    def test_legacy_approval_still_supports_stock_only_upload(self):
+        from .bulk_import import state
+        path = self.approve('OLD-RECEIPT','RECEIVE')
+        with tenant_context(self.a):
+            b = StockImportBatch.objects.get(reference='OLD-RECEIPT')
+            _, rows, version = state(self.location,[self.variant],legacy=True)
+            b.approved_rows, b.approval_version = rows, version
+            b.save(update_fields=['approved_rows','approval_version'])
+        raw = b'batch_reference,sku,quantity,online_wholesale_pack_size\nOLD-RECEIPT,TEST-1,3,8\n'
+        self.assertEqual(self.api.post(path+'upload/',{'file':SimpleUploadedFile('stock.csv',raw)},
+                                      format='multipart',**self.admin).status_code,400)
+        staged = self.upload(path,'OLD-RECEIPT',3)
+        self.assertEqual(staged.status_code,200,staged.data)
+        self.assertEqual(self.api.post(path+'post/',{'preview_version':str(staged.data['preview_version']),
+                         'confirmed':True},format='json',**self.staff).status_code,200)
+        self.assertEqual(self.stock(),23)

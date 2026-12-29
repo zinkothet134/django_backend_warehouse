@@ -55,7 +55,8 @@ class ProductVariantAdmin(admin.ModelAdmin):
     """
     list_display = ('sku', 'product', 'display_attributes', 'cost_price', 'wholesale_price', 'retail_price', 'online_wholesale_pack_size', 'is_active')
     list_filter = ('is_active', 'product__category', 'online_wholesale_pack_size')
-    actions = ["pack_four", "pack_five", "pack_six", "pack_unconfigured"]
+    actions = ["pack_three", "pack_four", "pack_five", "pack_six", "pack_seven",
+               "pack_eight", "pack_nine", "pack_ten", "pack_unconfigured"]
 
     def get_readonly_fields(self, request, obj=None):
         return super().get_readonly_fields(request, obj) + (() if can_set_bundle(request) else ("online_wholesale_pack_size",))
@@ -80,6 +81,26 @@ class ProductVariantAdmin(admin.ModelAdmin):
     @admin.action(permissions=["bundle"], description="Set wholesale bundle: 6 pairs (၆ ရံ)")
     def pack_six(self, request, queryset):
         self._set_bundle(request, queryset, 6)
+
+    @admin.action(permissions=["bundle"], description="Set wholesale bundle: 3 pairs")
+    def pack_three(self, request, queryset):
+        self._set_bundle(request, queryset, 3)
+
+    @admin.action(permissions=["bundle"], description="Set wholesale bundle: 7 pairs")
+    def pack_seven(self, request, queryset):
+        self._set_bundle(request, queryset, 7)
+
+    @admin.action(permissions=["bundle"], description="Set wholesale bundle: 8 pairs")
+    def pack_eight(self, request, queryset):
+        self._set_bundle(request, queryset, 8)
+
+    @admin.action(permissions=["bundle"], description="Set wholesale bundle: 9 pairs")
+    def pack_nine(self, request, queryset):
+        self._set_bundle(request, queryset, 9)
+
+    @admin.action(permissions=["bundle"], description="Set wholesale bundle: 10 pairs")
+    def pack_ten(self, request, queryset):
+        self._set_bundle(request, queryset, 10)
 
     @admin.action(permissions=["bundle"], description="Clear bundle size (disable online wholesale orders)")
     def pack_unconfigured(self, request, queryset):

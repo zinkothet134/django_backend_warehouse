@@ -17,6 +17,7 @@ from .models import OnlineOrder, ShopConfiguration, WholesaleAccess
 from .security import current_schema, wholesale_access
 from .catalog import visible_products
 from .views import ShopView
+from products.pack_sizes import BUNDLE_SIZES
 from products.models import ProductVariant
 from inventory.models import Stock
 from sales.serializers import OrderSerializer
@@ -38,7 +39,7 @@ class LineInput(serializers.Serializer):
     quantity = serializers.IntegerField(min_value=1, max_value=1000)
     unit_price = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal("0.01"))
     # Optional for older receipt retries. New wholesale requests must specify it.
-    pack_size = serializers.IntegerField(required=False, min_value=4, max_value=6)
+    pack_size = serializers.IntegerField(required=False, min_value=min(BUNDLE_SIZES), max_value=max(BUNDLE_SIZES))
 
 
 class RequestInput(serializers.Serializer):
@@ -88,7 +89,7 @@ def review_lines(config, records, mode, lock=False, existing_order=False):
         bundle = None
         if mode == "wholesale" and (not existing_order or "pack_size" in row):
             bundle = v.online_wholesale_pack_size
-            if bundle not in (4, 5, 6) or row.get("pack_size") != bundle or row["quantity"] % bundle:
+            if bundle not in BUNDLE_SIZES or row.get("pack_size") != bundle or row["quantity"] % bundle:
                 raise BundleRequired()
         elif mode == "retail" and "pack_size" in row:
             raise BundleRequired()

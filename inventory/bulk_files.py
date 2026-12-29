@@ -8,6 +8,8 @@ from pathlib import PurePosixPath
 from xml.etree import ElementTree
 from openpyxl.utils.cell import coordinate_from_string, column_index_from_string
 from openpyxl import Workbook, load_workbook
+from openpyxl.worksheet.datavalidation import DataValidation
+from products.pack_sizes import PACK_SIZES
 
 MAX_FILE = 2 * 1024 * 1024
 MAX_UNPACKED = 12 * 1024 * 1024
@@ -19,7 +21,8 @@ MAX_COLUMNS = 12
 MAX_QTY = 1000000
 MAX_STOCK = 2147483647
 HEADERS = ('batch_reference','sku','product','variant','warehouse','wholesale_price','quantity')
-ALIASES = {'reference':'batch_reference','batch_reference':'batch_reference','sku':'sku','product':'product','product_name':'product','variant':'variant','warehouse':'warehouse','location':'warehouse','wholesale_price':'wholesale_price','quantity':'quantity','received_qty':'quantity','quantity_received':'quantity'}
+PACK_HEADER = 'online_wholesale_pack_size'
+ALIASES = {'reference':'batch_reference','batch_reference':'batch_reference','sku':'sku','product':'product','product_name':'product','variant':'variant','warehouse':'warehouse','location':'warehouse','wholesale_price':'wholesale_price','quantity':'quantity','received_qty':'quantity','quantity_received':'quantity','pack_size':PACK_HEADER,PACK_HEADER:PACK_HEADER}
 _DIGITS = str.maketrans('၀၁၂၃၄၅၆၇၈၉','0123456789')
 
 
@@ -115,7 +118,7 @@ def read_table(raw, filename, require_quantity=True):
         for v in header:
             n=re.sub(r'[\s-]+','_',cell(v).lower())
             names.append(ALIASES.get(n,n))
-        if any(n not in HEADERS for n in names) or len(set(names))!=len(names) or 'sku' not in names or (require_quantity and not {'quantity','batch_reference'}.issubset(names)):
+        if any(n not in (*HEADERS, PACK_HEADER) for n in names) or len(set(names))!=len(names) or 'sku' not in names or (require_quantity and not {'quantity','batch_reference'}.issubset(names)):
             raise FileProblem('Use unique supported headers; Batch_reference, SKU and Quantity are required for stock uploads.')
         result=[]
         for index,row in enumerate(rows,2):
@@ -161,21 +164,53 @@ def match_rows(records, approved, reference, warehouse, mode):
             except (InvalidOperation,ValueError): raise FileProblem(f'Row {n}: wholesale price differs from the approved list.') from None
         try: qty=quantity(rec.get('quantity',''),mode)
         except FileProblem as e:raise FileProblem(f'Row {n}: {e}') from None
-        result.append({'variant_id':pk,'quantity':qty})
+        row = {'variant_id':pk,'quantity':qty}
+        if rec.get(PACK_HEADER, '') != '':
+            if PACK_HEADER not in item:
+                raise FileProblem(f'Row {n}: this older approval does not support bundle edits. Create a new approval.')
+            try:
+                size = pack_size(rec[PACK_HEADER])
+            except FileProblem as e:
+                raise FileProblem(f'Row {n}: {e}') from None
+            if size != item[PACK_HEADER]:
+                row.update(pack_before=item[PACK_HEADER], pack_after=size)
+        result.append(row)
     if seen!={x['id'] for x in approved}: raise FileProblem('Upload exactly one row for every approved SKU. No approved rows may be omitted.')
     return sorted(result,key=lambda x:x['variant_id'])
 
 
+def pack_size(value):
+    s = cell(value).translate(_DIGITS)
+    if not re.fullmatch(r'[0-9]{1,2}(?:\.0+)?', s) or int(Decimal(s)) not in PACK_SIZES:
+        raise FileProblem('Bundle size must be 0 (not configured) or a whole number from 3 to 10.')
+    return int(Decimal(s))
+
+
 def build_template(reference, warehouse, approved, ext):
     rows=[[reference,r['sku'],r['product'],r['variant'],warehouse,r['wholesale_price'],''] for r in approved]
+    headers = HEADERS
+    if approved and all(PACK_HEADER in r for r in approved):
+        headers = (*HEADERS, PACK_HEADER)
+        for row, approved_row in zip(rows, approved):
+            row.append(str(approved_row[PACK_HEADER]))
     if ext=='csv':
-        f=io.StringIO(newline='');w=csv.writer(f);w.writerow(HEADERS);w.writerows([[safe_text(x) for x in r] for r in rows]);return f.getvalue().encode('utf-8-sig')
-    book=Workbook();sheet=book.active;sheet.title='Stock import';sheet.append(HEADERS)
+        f=io.StringIO(newline='');w=csv.writer(f);w.writerow(headers);w.writerows([[safe_text(x) for x in r] for r in rows]);return f.getvalue().encode('utf-8-sig')
+    book=Workbook();sheet=book.active;sheet.title='Stock import';sheet.append(headers)
     for row in rows:
         sheet.append(row)
         for c in sheet[sheet.max_row]: c.data_type='s'
     sheet.freeze_panes='A2';sheet.auto_filter.ref=sheet.dimensions
     for col,width in zip('ABCDEFG',(23,26,35,30,28,18,14)):sheet.column_dimensions[col].width=width
+    if PACK_HEADER in headers:
+        sheet.column_dimensions['H'].width=32
+        validation = DataValidation(type='list', formula1='"' + ','.join(map(str, PACK_SIZES)) + '"',
+                                    allow_blank=True, showErrorMessage=True, showInputMessage=True)
+        validation.errorTitle = 'Invalid bundle size'
+        validation.error = 'Choose 3–10 pairs or 0 to disable online wholesale ordering.'
+        validation.promptTitle = 'Pairs per bundle'
+        validation.prompt = 'Blank = keep current size; 0 = not configured. Admin only.'
+        sheet.add_data_validation(validation)
+        validation.add(f'H2:H{len(rows)+1}')
     f=io.BytesIO();book.save(f);book.close();return f.getvalue()
 
 

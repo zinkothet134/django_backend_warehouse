@@ -2,6 +2,7 @@ import re
 import uuid
 from django.db import models
 from django.utils.text import slugify
+from .pack_sizes import PACK_CHOICES, PACK_SIZES
 
 # Create your models here.
 class Category(models.Model):
@@ -85,7 +86,7 @@ class ProductVariant(models.Model):
     )
     wholesale_price = models.DecimalField(max_digits=10, decimal_places=2)
     online_wholesale_pack_size = models.PositiveSmallIntegerField(
-        default=0, choices=[(0, "Not configured"), (4, "4 pairs"), (5, "5 pairs"), (6, "6 pairs")],
+        default=0, choices=PACK_CHOICES,
         help_text="Pairs per bundle for online wholesale orders only. 0 blocks online wholesale ordering. Prices and stock remain per pair.",
     )
     retail_price = models.DecimalField(max_digits=10, decimal_places=2)
@@ -94,7 +95,7 @@ class ProductVariant(models.Model):
 
     class Meta:
         constraints = [models.CheckConstraint(
-            check=models.Q(online_wholesale_pack_size__in=(0, 4, 5, 6)),
+            check=models.Q(online_wholesale_pack_size__in=PACK_SIZES),
             name="products_online_wholesale_pack_valid",
         )]
 

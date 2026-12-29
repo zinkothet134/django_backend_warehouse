@@ -1,6 +1,7 @@
 """Explicit public projection. Never serialize the POS ProductVariant model."""
 import re
 from django.db.models import Exists, OuterRef, Prefetch, Q
+from products.pack_sizes import BUNDLE_SIZES
 from products.models import Product, ProductVariant, ProductPhoto
 from inventory.models import Stock
 
@@ -50,7 +51,7 @@ def project_product(product, wholesale):
                            for item in sorted(variant.attribute_values.all(), key=lambda item: (item.attribute.name, item.value))],
             "unit_price": format(price, ".2f") if price > 0 else None,
             "in_stock": bool(variant.in_stock) if not wholesale else (
-                variant.online_wholesale_pack_size in (4, 5, 6) and bool(variant.bundle_in_stock)),
+                variant.online_wholesale_pack_size in BUNDLE_SIZES and bool(variant.bundle_in_stock)),
             **({"pack_size": variant.online_wholesale_pack_size} if wholesale else {}),
         })
     return {

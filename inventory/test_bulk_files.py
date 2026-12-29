@@ -122,3 +122,52 @@ class BulkFileTests(unittest.TestCase):
         approved = [{**APPROVED[0], 'id': i, 'sku': f'ALL-{i}'} for i in range(MAX_ROWS+1)]
         with self.assertRaises(FileProblem):
             read_table(build_template('GRN-1', 'Main', approved, 'xlsx'), 'oversize.xlsx')
+
+    def test_bundle_column_is_optional_exact_and_legacy_safe(self):
+        approved = [{**r, 'online_wholesale_pack_size': 4} for r in APPROVED]
+        for size in ('0', '3', '၄', '5', '6', '7', '8', '9', '10', ''):
+            raw = ('batch_reference,sku,quantity,online_wholesale_pack_size\n'
+                   f'GRN-1,IND-FOO-က,13,{size}\nGRN-1,00042,12,\n').encode()
+            result = match_rows(read_table(raw, 'stock.csv'), approved, 'GRN-1', 'Main', 'RECEIVE')
+            self.assertEqual(result[0]['quantity'], 13)  # Never multiply pair quantities.
+            expected = int(size) if size else 4
+            if expected != 4:
+                self.assertEqual((result[0]['pack_before'], result[0]['pack_after']), (4, expected))
+            else:
+                self.assertNotIn('pack_after', result[0])
+            self.assertNotIn('pack_after', result[1])
+        for size in ('1','2','11','-3','3.5','TRUE','=3+1','1e1'):
+            raw = ('batch_reference,sku,quantity,online_wholesale_pack_size\n'
+                   f'GRN-1,IND-FOO-က,13,{size}\nGRN-1,00042,12,\n').encode()
+            with self.subTest(size=size), self.assertRaises(FileProblem):
+                match_rows(read_table(raw, 'stock.csv'), approved, 'GRN-1', 'Main', 'RECEIVE')
+        with self.assertRaises(FileProblem):
+            parse(b'batch_reference,sku,quantity,online_wholesale_pack_size\nGRN-1,IND-FOO-\xe1\x80\x80,5,3\nGRN-1,00042,5,\n')
+
+    def test_new_excel_and_csv_templates_include_existing_pack_sizes(self):
+        approved = [{**r, 'online_wholesale_pack_size': n} for r,n in zip(APPROVED, (3,10))]
+        for kind in ('xlsx','csv'):
+            raw = build_template('GRN-1','Main',approved,kind)
+            if kind == 'xlsx':
+                book = load_workbook(io.BytesIO(raw))
+                self.assertEqual(book.active['H1'].value,'online_wholesale_pack_size')
+                self.assertEqual(book.active['H3'].value,'10')
+                self.assertEqual(book.active.data_validations.dataValidation[0].formula1, '"0,3,4,5,6,7,8,9,10"')
+                book.active['G2'] = 5
+                book.active['G3'] = 9
+                book.active['H2'] = 7
+                out = io.BytesIO()
+                book.save(out); book.close(); data = out.getvalue()
+            else:
+                table = list(csv_module.reader(io.StringIO(raw.decode('utf-8-sig'))))
+                self.assertEqual(table[0][-1],'online_wholesale_pack_size')
+                self.assertEqual(table[2][-1],'10')
+                table[1][6:8] = ['5','7']
+                table[2][6] = '9'
+                out = io.StringIO(newline='')
+                csv_module.writer(out).writerows(table)
+                data = out.getvalue().encode()
+            self.assertEqual(match_rows(read_table(data,'stock.'+kind),approved,'GRN-1','Main','RECEIVE'),[
+                {'variant_id':1,'quantity':5,'pack_before':3,'pack_after':7},
+                {'variant_id':2,'quantity':9},
+            ])

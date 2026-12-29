@@ -393,8 +393,11 @@ class StorefrontTests(TransactionTestCase):
         from .models import OnlineOrder
         self.online_setup()
         token = self.login().data["token"]
-        for size in (4, 5, 6):
+        from django.core.cache import cache
+        for size in range(3, 11):
             with self.subTest(size=size):
+                # Isolate each pack-size scenario from the 20/min order throttle.
+                cache.clear()
                 with tenant_context(self.a):
                     ProductVariant.objects.filter(pk=self.sku.pk).update(online_wholesale_pack_size=size)
                     Stock.objects.filter(variant=self.sku).update(quantity_on_hand=20)
