@@ -225,6 +225,13 @@ class OrderSerializer(serializers.ModelSerializer):
                     phone=c_phone or None, address=c_address or None,
                 )
 
+        # Preserve a supplied address when the customer has none.
+        if customer and c_address and not (customer.address or "").strip():
+            Customer.objects.filter(
+                pk=customer.pk,
+                address=customer.address,
+            ).update(address=c_address)
+
         payment_due_date = validated_data.pop("payment_due_date", None)
         payment_notes = validated_data.pop("payment_notes", "")
         order = Order.objects.create(
