@@ -36,7 +36,7 @@ class Product(models.Model):
     is_active = models.BooleanField(default=True)
 
     def __str__(self):
-        return f"{self.brand.name} {self.name}"
+        return f"{self.brand.name} {self.name}" if self.brand_id is not None else self.name
     
 class Attribute(models.Model):
     """

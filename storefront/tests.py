@@ -502,3 +502,45 @@ class StorefrontTests(TransactionTestCase):
             with self.assertRaises(PermissionDenied):
                 panel.pack_four(request, queryset)
             self.assertEqual(queryset.get().online_wholesale_pack_size, 6)
+
+    def test_admin_variant_change_with_brandless_product(self):
+        """Rendering the product select must not fail for an unrelated brandless row."""
+        with tenant_context(self.a):
+            brandless = Product.objects.create(name="Brandless test footwear")
+            self.assertEqual(str(brandless), "Brandless test footwear")
+            self.assertEqual(str(self.product), "India " + self.product.name)
+            variant = ProductVariant.objects.create(
+                product=brandless, sku="BRANDLESS-TEST", wholesale_price="8000", retail_price="10000",
+            )
+            admin_user = get_user_model().objects.create_superuser(
+                username="bundle-edit-admin", email="bundle-edit@example.test",
+                password="test-only-password", role="ADMIN",
+            )
+            self.web.force_login(admin_user)
+            existing = ProductVariant.objects.get(pk=self.sku.pk)
+            original = {
+                "product": existing.product_id, "sku": existing.sku, "barcode": existing.barcode,
+                "cost_price": str(existing.cost_price), "wholesale_price": str(existing.wholesale_price),
+                "retail_price": str(existing.retail_price), "is_active": "on",
+                "attribute_values": list(existing.attribute_values.values_list("pk", flat=True)),
+            }
+        for variant_id in (existing.pk, variant.pk):
+            page = self.web.get(f"/admin/products/productvariant/{variant_id}/change/", HTTP_HOST="shop-a.test")
+            self.assertEqual(page.status_code, 200)
+            self.assertContains(page, "Brandless test footwear")
+            self.assertContains(page, 'name="online_wholesale_pack_size"')
+        response = self.web.post(
+            f"/admin/products/productvariant/{existing.pk}/change/",
+            {**original, "online_wholesale_pack_size": "6", "_save": "Save"}, HTTP_HOST="shop-a.test",
+        )
+        self.assertEqual(response.status_code, 302)
+        with tenant_context(self.a):
+            existing.refresh_from_db()
+            self.assertEqual(existing.online_wholesale_pack_size, 6)
+            self.assertEqual(existing.product_id, original["product"])
+            self.assertEqual(existing.sku, original["sku"])
+            self.assertEqual(str(existing.cost_price), original["cost_price"])
+            self.assertEqual(str(existing.wholesale_price), original["wholesale_price"])
+            self.assertEqual(str(existing.retail_price), original["retail_price"])
+            self.assertEqual(set(existing.attribute_values.values_list("pk", flat=True)), set(original["attribute_values"]))
+            self.assertEqual(Stock.objects.get(variant=existing).quantity_on_hand, 4)
