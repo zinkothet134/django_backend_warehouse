@@ -60,10 +60,10 @@ def exchange_code(code):
     return signing.dumps({"tenant": schema, "access": access.pk, "version": str(access.version)}, salt=TOKEN_SALT)
 
 
-def wholesale_authorized(request):
+def wholesale_access(request, lock=False):
     header = request.headers.get("Authorization")
     if header is None:
-        return False
+        return None
     schema = current_schema()
     parts = header.split()
     if len(parts) != 2 or parts[0] != "Shop" or len(parts[1]) > 1024:
@@ -78,6 +78,12 @@ def wholesale_authorized(request):
             raise InvalidShopAccess()
     except (signing.BadSignature, ValueError, TypeError, AttributeError, OverflowError):
         raise InvalidShopAccess() from None
-    if not WholesaleAccess.objects.filter(pk=access_id, approved=True, version=version).exists():
+    qs = WholesaleAccess.objects.filter(pk=access_id, approved=True, version=version)
+    access = (qs.select_for_update() if lock else qs).first()
+    if not access:
         raise InvalidShopAccess()
-    return True
+    return access
+
+
+def wholesale_authorized(request):
+    return wholesale_access(request) is not None

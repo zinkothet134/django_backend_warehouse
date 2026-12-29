@@ -45,6 +45,7 @@ class ShopInfo(ShopView):
         brands = products.filter(brand__isnull=False).order_by("brand__name", "brand_id").values("brand_id", "brand__name").distinct()
         return Response({
             "name": self.config.shop_name,
+            "orders_enabled": self.config.orders_enabled,
             "contact_phone": self.config.contact_phone,
             "price_type": "wholesale" if wholesale else "retail",
             "categories": [{"id": row["category_id"], "name": row["category__name"]} for row in categories],

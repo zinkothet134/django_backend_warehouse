@@ -7,6 +7,7 @@ class ShopConfiguration(models.Model):
     """One explicit, default-disabled public storefront per existing tenant."""
     id = models.PositiveSmallIntegerField(primary_key=True, default=1, editable=False)
     enabled = models.BooleanField(default=False, help_text="Publish active products and their public retail prices, excluding the hidden products below.")
+    orders_enabled = models.BooleanField(default=False, help_text="Allow customers to submit pending online orders.")
     shop_name = models.CharField(max_length=150)
     contact_phone = models.CharField(max_length=32, blank=True, validators=[
         RegexValidator(r"^\+?[0-9][0-9 ()-]{4,30}$", "Enter a public contact phone number.")
@@ -39,3 +40,25 @@ class WholesaleAccess(models.Model):
 
     def __str__(self):
         return f"Wholesale access #{self.pk}"
+
+class OnlineOrder(models.Model):
+    """A customer request only; no inventory or financial writes before approval."""
+    reference = models.UUIDField(unique=True, editable=False)
+    fingerprint = models.CharField(max_length=64, editable=False)
+    price_type = models.CharField(max_length=10)
+    customer_name = models.CharField(max_length=255)
+    customer_phone = models.CharField(max_length=20)
+    customer_address = models.TextField()
+    wholesale_access = models.ForeignKey(WholesaleAccess, null=True, blank=True,
+        on_delete=models.SET_NULL, related_name="+")
+    lines = models.JSONField()
+    total = models.DecimalField(max_digits=10, decimal_places=2)
+    status = models.CharField(max_length=12, default="PENDING", db_index=True)
+    sale = models.OneToOneField("sales.Order", null=True, blank=True,
+        on_delete=models.PROTECT, related_name="online_request")
+    reviewed_by = models.CharField(max_length=255, blank=True)
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-pk"]

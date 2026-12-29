@@ -1,0 +1,219 @@
+"""Tenant-local requests and explicit admin conversion using normal POS checkout."""
+import hashlib
+import json
+from decimal import Decimal
+from django.db import transaction
+from django.shortcuts import get_object_or_404
+from django.utils import timezone
+from django.utils.cache import add_never_cache_headers
+from rest_framework import serializers
+from rest_framework.exceptions import APIException, NotFound, PermissionDenied, ValidationError
+from rest_framework.permissions import IsAuthenticated, AllowAny
+from rest_framework.response import Response
+from rest_framework.views import APIView
+from rest_framework.throttling import SimpleRateThrottle
+from rest_framework.pagination import PageNumberPagination
+from .models import OnlineOrder, ShopConfiguration, WholesaleAccess
+from .security import current_schema, wholesale_access
+from .catalog import visible_products
+from .views import ShopView
+from products.models import ProductVariant
+from inventory.models import Stock
+from sales.serializers import OrderSerializer
+
+
+class ReviewRequired(APIException):
+    status_code = 409
+    default_detail = "Prices or availability changed; review the order again."
+    default_code = "review_required"
+
+
+class LineInput(serializers.Serializer):
+    variant = serializers.IntegerField(min_value=1, max_value=9223372036854775807)
+    quantity = serializers.IntegerField(min_value=1, max_value=1000)
+    unit_price = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal("0.01"))
+
+
+class RequestInput(serializers.Serializer):
+    reference = serializers.UUIDField()
+    price_type = serializers.ChoiceField(choices=["retail", "wholesale"])
+    customer_name = serializers.CharField(max_length=255)
+    customer_phone = serializers.RegexField(r"^\+?[0-9][0-9 ()-]{4,18}$", max_length=20)
+    customer_address = serializers.CharField(max_length=1000)
+    lines = LineInput(many=True, min_length=1, max_length=30)
+
+    def validate_lines(self, lines):
+        if len({row["variant"] for row in lines}) != len(lines):
+            raise ValidationError("Combine duplicate variants.")
+        return sorted(lines, key=lambda row: row["variant"])
+
+
+class ReferenceInput(serializers.Serializer):
+    reference = serializers.UUIDField()
+
+
+class OrderThrottle(SimpleRateThrottle):
+    scope = "shop_online_order"
+    def get_rate(self):
+        return "20/min"
+    def get_cache_key(self, request, view):
+        return f"shop_order:{current_schema()}:{self.get_ident(request)}"
+
+
+def receipt(order):
+    return {"reference": str(order.reference), "number": order.pk, "status": order.status}
+
+
+def review_lines(config, records, mode, lock=False):
+    variants = ProductVariant.objects.filter(pk__in=[r["variant"] for r in records],
+        is_active=True, product_id__in=visible_products(config).values("pk")).select_related("product").order_by("pk")
+    if lock:
+        variants = variants.select_for_update()
+    by_id = {v.pk: v for v in variants}
+    lines, total = [], Decimal("0.00")
+    for row in records:
+        v = by_id.get(row["variant"])
+        if not v:
+            raise ReviewRequired()
+        price = v.wholesale_price if mode == "wholesale" else v.retail_price
+        if price <= 0 or price != Decimal(row["unit_price"]):
+            raise ReviewRequired()
+        if not Stock.objects.filter(variant=v, location__is_active=True,
+                quantity_on_hand__gte=row["quantity"]).exists():
+            raise ReviewRequired("Insufficient stock for one or more items.")
+        total += price * row["quantity"]
+        lines.append({"variant": v.pk, "sku": v.sku, "product_name": v.product.name,
+                      "quantity": row["quantity"], "unit_price": format(price, ".2f")})
+    if not Decimal("0") < total <= Decimal("99999999.99"):
+        raise ValidationError("Order total is outside supported limits.")
+    return lines, total
+
+
+class SubmitOrder(ShopView):
+    throttle_classes = [OrderThrottle]
+
+    @transaction.atomic
+    def post(self, request):
+        form = RequestInput(data=request.data)
+        form.is_valid(raise_exception=True)
+        data = form.validated_data
+        # Serialize submissions within this tenant; protect the unique retry key.
+        config = get_object_or_404(ShopConfiguration.objects.select_for_update(), pk=1, enabled=True)
+        access = wholesale_access(request, lock=True)
+        mode = "wholesale" if access else "retail"
+        if data["price_type"] != mode:
+            raise ReviewRequired("Pricing access changed.")
+        fp = hashlib.sha256(json.dumps([access.pk if access else None, data],
+            sort_keys=True, default=str).encode()).hexdigest()
+        prior = OnlineOrder.objects.filter(reference=data["reference"]).first()
+        if prior:
+            if prior.fingerprint != fp:
+                raise ReviewRequired("Request reference already used.")
+            return Response(receipt(prior))
+        if not config.orders_enabled:
+            raise PermissionDenied("Online orders are disabled.")
+        lines, total = review_lines(config, data["lines"], mode)
+        order = OnlineOrder.objects.create(reference=data["reference"], fingerprint=fp,
+            price_type=mode, customer_name=data["customer_name"], customer_phone=data["customer_phone"],
+            customer_address=data["customer_address"], wholesale_access=access, lines=lines, total=total)
+        return Response(receipt(order), status=201)
+
+
+class OrderStatus(APIView):
+    # A high-entropy UUID is the receipt secret. Never return names, prices, IDs of
+    # customers, or line items. POST avoids putting the secret in URL/logs.
+    authentication_classes = []
+    permission_classes = [AllowAny]
+    throttle_classes = [OrderThrottle]
+
+    def post(self, request):
+        current_schema()
+        form = ReferenceInput(data=request.data)
+        form.is_valid(raise_exception=True)
+        order = get_object_or_404(OnlineOrder, reference=form.validated_data["reference"])
+        return Response(receipt(order))
+
+    def finalize_response(self, request, response, *args, **kwargs):
+        response = super().finalize_response(request, response, *args, **kwargs)
+        add_never_cache_headers(response)
+        return response
+
+
+def staff_row(order):
+    return {**receipt(order), "created_at": order.created_at.isoformat(), "price_type": order.price_type,
+            "customer_name": order.customer_name, "customer_phone": order.customer_phone,
+            "customer_address": order.customer_address, "lines": order.lines, "total": str(order.total),
+            "sale_id": order.sale_id, "reviewed_by": order.reviewed_by,
+            "wholesale_customer": order.wholesale_access.customer.name if order.wholesale_access else None}
+
+
+class StaffOrders(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def initial(self, request, *args, **kwargs):
+        super().initial(request, *args, **kwargs)
+        current_schema()
+        if not request.user.is_active or not (request.user.is_superuser or request.user.role == "ADMIN"):
+            raise PermissionDenied("Admin access required.")
+
+    def finalize_response(self, request, response, *args, **kwargs):
+        response = super().finalize_response(request, response, *args, **kwargs)
+        add_never_cache_headers(response)
+        return response
+
+    def get(self, request):
+        status = request.query_params.get("status", "PENDING")
+        if status not in ("PENDING", "APPROVED", "REJECTED", "ALL"):
+            raise ValidationError("Invalid status.")
+        qs = OnlineOrder.objects.select_related("wholesale_access__customer")
+        if status != "ALL":
+            qs = qs.filter(status=status)
+        pager = PageNumberPagination()
+        pager.page_size = 15
+        page = pager.paginate_queryset(qs, request)
+        return pager.get_paginated_response([staff_row(row) for row in page])
+
+
+class ReviewOrder(StaffOrders):
+    http_method_names = ["post", "options"]
+    @transaction.atomic
+    def post(self, request, order_id):
+        if not isinstance(request.data, dict) or request.data.get("action") not in ("approve", "reject"):
+            raise ValidationError("Choose approve or reject.")
+        action = request.data["action"]
+        order = get_object_or_404(OnlineOrder.objects.select_for_update(), pk=order_id)
+        target = "APPROVED" if action == "approve" else "REJECTED"
+        if order.status == target:
+            return Response(staff_row(order))
+        if order.status != "PENDING":
+            raise ReviewRequired("This request has already been reviewed.")
+        if action == "approve":
+            config = get_object_or_404(ShopConfiguration.objects.select_for_update(), pk=1, enabled=True)
+            access = None
+            if order.price_type == "wholesale":
+                access = WholesaleAccess.objects.select_for_update().filter(pk=order.wholesale_access_id, approved=True).first()
+                if not access:
+                    raise ReviewRequired("Wholesale approval was revoked.")
+            lines, total = review_lines(config, order.lines, order.price_type, lock=True)
+            if total != order.total:
+                raise ReviewRequired()
+            # Explicitly unpaid. Do NOT let OrderSerializer's omitted amount_paid
+            # default to a fully paid sale. Staff must verify identity/contact first.
+            checkout = {"items": [{"variant": r["variant"], "quantity": r["quantity"],
+                                    "price_at_sale": r["unit_price"]} for r in lines],
+                        "order_type": order.price_type.upper(), "payment_method": "CASH",
+                        "amount_paid": "0.00", "payment_notes": f"Online order #{order.pk}; payment pending."}
+            if access:
+                checkout["customer"] = access.customer_id
+            else:
+                checkout.update(customer_name=order.customer_name, customer_phone=order.customer_phone)
+            # Delivery address is retained on the request, never overwrites POS customer profile.
+            serializer = OrderSerializer(data=checkout, context={"request": request})
+            serializer.is_valid(raise_exception=True)
+            sale = serializer.save(cashier=str(request.user))
+            order.sale = sale
+        order.status = target
+        order.reviewed_at = timezone.now()
+        order.reviewed_by = str(request.user)
+        order.save(update_fields=["sale", "status", "reviewed_at", "reviewed_by"])
+        return Response(staff_row(order))

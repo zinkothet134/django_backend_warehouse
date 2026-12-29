@@ -30,8 +30,8 @@ class ShopAdminAccess:
 
 @admin.register(ShopConfiguration)
 class ShopConfigurationAdmin(ShopAdminAccess, admin.ModelAdmin):
-    list_display = ("shop_name", "enabled", "updated_at")
-    fields = ("shop_name", "enabled", "contact_phone", "hidden_products", "updated_at")
+    list_display = ("shop_name", "enabled", "orders_enabled", "updated_at")
+    fields = ("shop_name", "enabled", "orders_enabled", "contact_phone", "hidden_products", "updated_at")
     readonly_fields = ("updated_at",)
     filter_horizontal = ("hidden_products",)
 

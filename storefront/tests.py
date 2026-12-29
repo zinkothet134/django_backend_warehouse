@@ -264,3 +264,126 @@ class StorefrontTests(TransactionTestCase):
         with tenant_context(self.a):
             access.refresh_from_db()
             self.assertEqual(access.code_digest, initial_digest)
+
+    def online_setup(self):
+        from django.core.cache import cache
+        cache.clear()
+        with tenant_context(self.a):
+            ShopConfiguration.objects.filter(pk=1).update(orders_enabled=True)
+            return get_user_model().objects.create_user(username="online-admin", role="ADMIN", is_staff=True)
+
+    def online_payload(self, **changes):
+        import uuid
+        data = {"reference": str(uuid.uuid4()), "price_type": "retail", "customer_name": "New shopper",
+                "customer_phone": "09123456781", "customer_address": "Mandalay",
+                "lines": [{"variant": self.sku.pk, "quantity": 2, "unit_price": "10000.00"}]}
+        data.update(changes)
+        return data
+
+    def online_submit(self, data, token=None):
+        kw = {"HTTP_AUTHORIZATION": "Shop " + token} if token else {}
+        return self.web.post("/api/shop/orders/", data, format="json", HTTP_HOST="shop-a.test", **kw)
+
+    def online_review(self, pk, action="approve"):
+        return self.web.post(f"/api/shop/staff/orders/{pk}/review/", {"action": action},
+                             format="json", HTTP_HOST="shop-a.test")
+
+    def test_online_disabled_and_forged_price(self):
+        from .models import OnlineOrder
+        data = self.online_payload()
+        self.assertEqual(self.online_submit(data).status_code, 403)
+        self.online_setup()
+        data["lines"][0]["unit_price"] = "0.01"
+        self.assertEqual(self.online_submit(data).status_code, 409)
+        data["lines"][0]["unit_price"] = "8000.00"
+        data["price_type"] = "wholesale"
+        self.assertEqual(self.online_submit(data).status_code, 409)
+        with tenant_context(self.a):
+            self.assertEqual(OnlineOrder.objects.count(), 0)
+            self.assertEqual(Order.objects.count(), 0)
+
+    def test_online_pending_idempotent_then_unpaid_sale(self):
+        from .models import OnlineOrder
+        from sales.models import OrderPayment
+        admin = self.online_setup()
+        data = self.online_payload()
+        r = self.online_submit(data)
+        self.assertEqual(r.status_code, 201, r.content)
+        self.assertEqual(self.online_submit(data).data, r.data)
+        pk = r.data["number"]
+        self.assertEqual(r.data["status"], "PENDING")
+        with tenant_context(self.a):
+            self.assertEqual(OnlineOrder.objects.count(), 1)
+            self.assertEqual(Order.objects.count(), 0)
+            self.assertEqual(Stock.objects.get(variant=self.sku).quantity_on_hand, 4)
+            self.assertFalse(Customer.objects.filter(phone=data["customer_phone"]).exists())
+        self.assertIn(self.online_review(pk).status_code, (401, 403))
+        self.web.force_authenticate(user=admin)
+        r = self.online_review(pk)
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(r.data["status"], "APPROVED")
+        self.assertEqual(self.online_review(pk).data["sale_id"], r.data["sale_id"])
+        with tenant_context(self.a):
+            order = Order.objects.get()
+            self.assertEqual(order.payment_status, "UNPAID")
+            self.assertEqual(order.amount_paid, 0)
+            self.assertEqual(order.total_amount, 20000)
+            self.assertEqual(OrderPayment.objects.count(), 0)
+            self.assertEqual(Stock.objects.get(variant=self.sku).quantity_on_hand, 2)
+
+    def test_online_price_change_and_reject_leave_stock_unchanged(self):
+        from .models import OnlineOrder
+        admin = self.online_setup()
+        pk = self.online_submit(self.online_payload()).data["number"]
+        with tenant_context(self.a):
+            ProductVariant.objects.filter(pk=self.sku.pk).update(retail_price="12000")
+        self.web.force_authenticate(user=admin)
+        self.assertEqual(self.online_review(pk).status_code, 409)
+        self.assertEqual(self.online_review(pk, "reject").status_code, 200)
+        self.assertEqual(self.online_review(pk).status_code, 409)
+        with tenant_context(self.a):
+            self.assertEqual(OnlineOrder.objects.get(pk=pk).status, "REJECTED")
+            self.assertEqual(Order.objects.count(), 0)
+            self.assertEqual(Stock.objects.get(variant=self.sku).quantity_on_hand, 4)
+
+    def test_online_wholesale_identity_revocation_and_tenant_status(self):
+        admin = self.online_setup()
+        token = self.login().data["token"]
+        data = self.online_payload(price_type="wholesale")
+        data["lines"][0]["unit_price"] = "8000.00"
+        r = self.online_submit(data, token)
+        self.assertEqual(r.status_code, 201, r.content)
+        pk = r.data["number"]
+        self.assertEqual(self.web.post("/api/shop/order-status/", {"reference": data["reference"]},
+            format="json", HTTP_HOST="shop-b.test").status_code, 404)
+        status = self.web.post("/api/shop/order-status/", {"reference": data["reference"]},
+            format="json", HTTP_HOST="shop-a.test")
+        self.assertEqual(set(status.data), {"reference", "number", "status"})
+        with tenant_context(self.a):
+            WholesaleAccess.objects.filter(pk=self.access_id).update(approved=False)
+        self.web.force_authenticate(user=admin)
+        self.assertEqual(self.online_review(pk).status_code, 409)
+        with tenant_context(self.a):
+            self.assertEqual(Order.objects.count(), 0)
+
+    def test_online_wholesale_binds_approved_customer_and_staff_permission(self):
+        admin = self.online_setup()
+        token = self.login().data["token"]
+        data = self.online_payload(price_type="wholesale")
+        data["lines"][0]["unit_price"] = "8000.00"
+        response = self.online_submit(data, token)
+        self.assertEqual(response.status_code, 201, response.content)
+        pk = response.data["number"]
+        with tenant_context(self.a):
+            cashier = get_user_model().objects.create_user(username="online-cashier", role="CASHIER")
+            account = WholesaleAccess.objects.get(pk=self.access_id).customer_id
+        self.web.force_authenticate(user=cashier)
+        self.assertEqual(self.online_review(pk).status_code, 403)
+        self.web.force_authenticate(user=admin)
+        r = self.online_review(pk)
+        self.assertEqual(r.status_code, 200, r.content)
+        with tenant_context(self.a):
+            order = Order.objects.get()
+            self.assertEqual(order.customer_id, account)
+            self.assertEqual(order.order_type, "WHOLESALE")
+            self.assertEqual(order.total_amount, 16000)
