@@ -17,4 +17,5 @@ urlpatterns = [
     path('api/sales/', include('sales.urls')),
     path('api/purchasing/', include('purchasing.urls')),
     path('api/viber/', include('viber_integration.urls')),
+    path('api/shop/', include('storefront.urls')),
 ]

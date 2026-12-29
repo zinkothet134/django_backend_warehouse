@@ -1,0 +1,266 @@
+"""Disposable two-tenant local PostgreSQL tests. Never run against production."""
+from django.contrib.auth import get_user_model
+from django.db import connection
+from django.test import TransactionTestCase, override_settings, RequestFactory
+from django_tenants.utils import tenant_context
+from rest_framework.test import APIClient
+
+from customers.models import Client, Domain
+from products.models import Product, ProductVariant, Brand, Category, ProductPhoto, Attribute, AttributeValue
+from inventory.models import Stock, WarehouseLocation
+from sales.models import Customer, Order
+from .models import ShopConfiguration, WholesaleAccess
+from .security import rotate_code, can_manage
+from .cors import allow_shop_origin
+
+
+@override_settings(ALLOWED_HOSTS=["shop-a.test", "shop-b.test"], SHOP_FRONTEND_ORIGINS=["https://shop.example.test"])
+class StorefrontTests(TransactionTestCase):
+    def setUp(self):
+        cfg = connection.settings_dict
+        if cfg.get("HOST") not in ("127.0.0.1", "localhost", "::1", "") or cfg.get("NAME") != "test_footwear_pos_dev":
+            self.fail("Safety stop: use disposable local test_footwear_pos_dev only.")
+        connection.set_schema_to_public()
+        self.tenants = []
+        for schema, host in [("shop_a_test", "shop-a.test"), ("shop_b_test", "shop-b.test")]:
+            tenant = Client.objects.create(schema_name=schema, name=schema)
+            self.tenants.append(tenant)
+            Domain.objects.create(tenant=tenant, domain=host, is_primary=True)
+        self.a, self.b = self.tenants
+        self.web = APIClient()
+        with tenant_context(self.a):
+            self.config = ShopConfiguration.objects.create(shop_name="Test footwear", enabled=True, contact_phone="09123456789")
+            brand = Brand.objects.create(name="India")
+            category = Category.objects.create(name="Footwear")
+            self.product = Product.objects.create(name="ဖိနပ်", brand=brand, category=category)
+            self.sku = ProductVariant.objects.create(product=self.product, sku="SECRET-SKU", barcode="PRIVATE-BARCODE",
+                cost_price="4321", wholesale_price="8000", retail_price="10000")
+            self.unpriced = ProductVariant.objects.create(product=self.product, sku="UNPRICED", cost_price="6", wholesale_price="0", retail_price="0")
+            ProductVariant.objects.create(product=self.product, sku="INACTIVE", is_active=False, wholesale_price="3", retail_price="4")
+            attr = Attribute.objects.create(name="Size")
+            self.sku.attribute_values.add(AttributeValue.objects.create(attribute=attr, value="42"))
+            self.sku.attribute_values.add(AttributeValue.objects.create(attribute=Attribute.objects.create(name="Color"), value="Blue"))
+            loc = WarehouseLocation.objects.create(name="Real store", is_active=True)
+            inactive_location = WarehouseLocation.objects.create(name="Closed", is_active=False)
+            Stock.objects.create(variant=self.sku, location=loc, quantity_on_hand=4)
+            Stock.objects.create(variant=self.unpriced, location=inactive_location, quantity_on_hand=99)
+            ProductPhoto.objects.create(product=self.product, image_jpeg=b"full-test-jpeg", thumbnail_jpeg=b"thumb-test-jpeg")
+            self.hidden = Product.objects.create(name="Private", brand=brand, category=category)
+            ProductVariant.objects.create(product=self.hidden, sku="HIDDEN", wholesale_price="5", retail_price="10")
+            ProductPhoto.objects.create(product=self.hidden, image_jpeg=b"hidden", thumbnail_jpeg=b"hidden")
+            self.config.hidden_products.add(self.hidden)
+            inactive = Product.objects.create(name="Inactive product", is_active=False)
+            ProductVariant.objects.create(product=inactive, sku="HIDDEN2", wholesale_price="5", retail_price="10")
+            Product.objects.create(name="No variants")
+            customer = Customer.objects.create(name="Private customer", phone="090000001")
+            access = WholesaleAccess(customer=customer, approved=True)
+            self.code = rotate_code(access)
+            access.save()
+            self.access_id = access.pk
+            inactive_access = WholesaleAccess(customer=Customer.objects.create(name="Not approved"), approved=False)
+            self.unapproved_code = rotate_code(inactive_access)
+            inactive_access.save()
+        with tenant_context(self.b):
+            ShopConfiguration.objects.create(shop_name="Other store", enabled=True)
+            product = Product.objects.create(pk=self.product.pk, name="Other tenant product")
+            ProductVariant.objects.create(product=product, sku="OTHER", wholesale_price="500", retail_price="700")
+            # The same numeric access ID must not make a signed token valid on another tenant.
+            other = WholesaleAccess(pk=self.access_id, customer=Customer.objects.create(name="Other customer"), approved=True)
+            rotate_code(other)
+            other.save()
+
+    def tearDown(self):
+        connection.set_schema_to_public()
+        for tenant in getattr(self, "tenants", []):
+            tenant.delete(force_drop=True)
+        super().tearDown()
+
+    def get(self, path, token=None, host="shop-a.test", data=None, **kwargs):
+        if token is not None:
+            kwargs["HTTP_AUTHORIZATION"] = "Shop " + token
+        return self.web.get("/api/shop/" + path, data or {}, HTTP_HOST=host, **kwargs)
+
+    def login(self, code=None, host="shop-a.test"):
+        return self.web.post("/api/shop/login/", {"code": code or self.code}, format="json", HTTP_HOST=host)
+
+    def test_public_projection_search_prices_and_availability(self):
+        r = self.get("products/")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(r.data["count"], 1)
+        self.assertEqual(r.data["price_type"], "retail")
+        product = r.data["results"][0]
+        self.assertEqual(set(product), {"id", "code", "name", "brand", "category", "has_photo", "variants"})
+        rows = {v["sku"]: v for v in product["variants"]}
+        self.assertEqual(set(rows), {"SECRET-SKU", "UNPRICED"})
+        self.assertEqual(set(rows["SECRET-SKU"]), {"id", "sku", "attributes", "unit_price", "in_stock"})
+        self.assertEqual(rows["SECRET-SKU"]["unit_price"], "10000.00")
+        self.assertTrue(rows["SECRET-SKU"]["in_stock"])
+        self.assertIsNone(rows["UNPRICED"]["unit_price"])
+        self.assertFalse(rows["UNPRICED"]["in_stock"])
+        self.assertNotIn("4321", str(r.data))
+        self.assertNotIn("PRIVATE-BARCODE", str(r.data))
+        self.assertNotIn("8000.00", str(r.data))
+        self.assertNotIn("Private customer", str(r.data))
+        self.assertIn("no-store", r["Cache-Control"])
+        self.assertIn("Authorization", r["Vary"])
+        for search in [f"P-{self.product.pk}", "SECRET-SKU", "ဖိနပ်", "42", "Blue"]:
+            self.assertEqual(self.get("products/", data={"search": search}).data["count"], 1)
+        self.assertEqual(self.get("products/", data={"search": "HIDDEN"}).data["count"], 0)
+        self.assertEqual(self.get("products/", data={"search": "x"*121}).status_code, 400)
+        self.assertEqual(self.get("products/", data={"brand": "bad"}).status_code, 400)
+        self.assertEqual(self.get("info/").data["categories"][0]["name"], "Footwear")
+
+    def test_wholesale_only_approved_revocation_and_cross_tenant(self):
+        self.assertEqual(self.login(self.unapproved_code).status_code, 401)
+        self.assertEqual(self.login("wrong").status_code, 401)
+        response = self.login()
+        self.assertEqual(response.status_code, 200)
+        token = response.data["token"]
+        self.assertEqual(response.data["expires_in"], 7200)
+        listing = self.get("products/", token).data
+        self.assertEqual(listing["price_type"], "wholesale")
+        self.assertEqual(listing["results"][0]["variants"][0]["unit_price"], "8000.00")
+        self.assertEqual(self.get("info/", token).data["price_type"], "wholesale")
+        self.assertEqual(self.get("products/", token, host="shop-b.test").status_code, 401)
+        self.assertEqual(self.login(host="shop-b.test").status_code, 401)
+        self.assertEqual(self.get("products/", host="shop-b.test").data["results"][0]["name"], "Other tenant product")
+        self.assertEqual(self.get("products/", token+"bad").status_code, 401)
+        self.assertEqual(self.get("products/", HTTP_AUTHORIZATION="Bearer staff-token").status_code, 401)
+        with tenant_context(self.a):
+            access = WholesaleAccess.objects.get(pk=self.access_id)
+            access.approved = False
+            access.save()
+        self.assertEqual(self.get("products/", token).status_code, 401)
+        with tenant_context(self.a):
+            access = WholesaleAccess.objects.get(pk=self.access_id)
+            access.approved = True
+            new_code = rotate_code(access)
+            access.save()
+        self.assertEqual(self.login().status_code, 401)
+        self.assertEqual(self.get("products/", token).status_code, 401)
+        self.assertEqual(self.login(new_code).status_code, 200)
+
+    def test_hidden_disabled_and_photo_guards(self):
+        self.assertEqual(self.get(f"products/{self.hidden.pk}/").status_code, 404)
+        self.assertEqual(self.get(f"photos/{self.hidden.pk}/").status_code, 404)
+        image = self.get(f"photos/{self.product.pk}/")
+        self.assertEqual(image.content, b"thumb-test-jpeg")
+        self.assertEqual(image["Content-Type"], "image/jpeg")
+        self.assertEqual(self.get(f"photos/{self.product.pk}/", data={"size":"full"}).content, b"full-test-jpeg")
+        with tenant_context(self.a):
+            self.config.enabled = False
+            self.config.save()
+        self.assertEqual(self.get("products/").status_code, 404)
+        self.assertEqual(self.get("info/").status_code, 404)
+        self.assertEqual(self.login().status_code, 404)
+        self.assertEqual(self.get(f"photos/{self.product.pk}/").status_code, 404)
+        self.assertEqual(self.get("products/", host="shop-b.test").status_code, 200)
+
+    def test_read_only_limit_and_scoped_cors(self):
+        with tenant_context(self.a):
+            before = list(Stock.objects.order_by("pk").values_list("pk", "quantity_on_hand"))
+            self.assertEqual(Order.objects.count(), 0)
+            user = get_user_model().objects.create_user(username="cashier", role="CASHIER", is_staff=True)
+            request = RequestFactory().get("/")
+            request.user = user
+            self.assertFalse(can_manage(request))
+            user.role = "ADMIN"
+            self.assertTrue(can_manage(request))
+        self.assertEqual(self.web.post("/api/shop/products/", {}, format="json", HTTP_HOST="shop-a.test").status_code, 405)
+        self.get("products/")
+        with tenant_context(self.a):
+            self.assertEqual(before, list(Stock.objects.order_by("pk").values_list("pk", "quantity_on_hand")))
+            self.assertEqual(Order.objects.count(), 0)
+        request = RequestFactory().get("/api/shop/products/", HTTP_ORIGIN="https://shop.example.test")
+        self.assertTrue(allow_shop_origin(None, request))
+        request = RequestFactory().get("/api/products/catalog/", HTTP_ORIGIN="https://shop.example.test")
+        self.assertFalse(allow_shop_origin(None, request))
+        request = RequestFactory().get("/api/shop/products/", HTTP_ORIGIN="https://other.example.test")
+        self.assertFalse(allow_shop_origin(None, request))
+
+    def test_admin_add_and_rotate_reveal_code_in_noncached_response(self):
+        from django.contrib.messages import get_messages
+        from .security import digest
+
+        with tenant_context(self.a):
+            admin_user = get_user_model().objects.create_superuser(
+                username="shop-admin", email="shop-admin@example.test",
+                password="test-only-password", role="ADMIN",
+            )
+            customer = Customer.objects.create(name="New approved customer")
+            self.web.force_login(admin_user)
+        add_url = "/admin/storefront/wholesaleaccess/add/"
+        response = self.web.post(add_url, {
+            "customer": customer.pk, "approved": "on", "_save": "Save",
+        }, HTTP_HOST="shop-a.test")
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, "storefront/admin/access_code.html")
+        code = response.context_data["access_code"]
+        self.assertTrue(code.startswith("CHUE-"))
+        self.assertContains(response, "Copy Access Code")
+        self.assertContains(response, code)
+        self.assertIn("no-store", response["Cache-Control"])
+        self.assertEqual(response["Referrer-Policy"], "no-referrer")
+        self.assertNotIn("Location", response)
+        self.assertNotIn(code, str(response.cookies))
+        self.assertFalse(any(code in str(m) for m in get_messages(response.wsgi_request)))
+        with tenant_context(self.a):
+            access = WholesaleAccess.objects.get(customer_id=customer.pk)
+            self.assertEqual(access.code_digest, digest(code))
+            self.assertNotEqual(access.code_digest, code)
+            access_id = access.pk
+        login_response = self.login(code)
+        self.assertEqual(login_response.status_code, 200)
+        old_token = login_response.data["token"]
+
+        api_url = f"/admin/storefront/wholesaleaccess/{access_id}/change/"
+        page = self.web.get(api_url, HTTP_HOST="shop-a.test")
+        self.assertEqual(page.status_code, 200)
+        self.assertNotContains(page, code)
+        normal = self.web.post(api_url, {
+            "approved": "on", "_continue": "Save and continue editing",
+        }, HTTP_HOST="shop-a.test")
+        self.assertEqual(normal.status_code, 302)
+        self.assertEqual(self.login(code).status_code, 200)
+
+        rotated = self.web.post(api_url, {
+            "approved": "on", "rotate_access_code": "on",
+            "_continue": "Save and continue editing",
+        }, HTTP_HOST="shop-a.test")
+        self.assertEqual(rotated.status_code, 200)
+        self.assertTemplateUsed(rotated, "storefront/admin/access_code.html")
+        new_code = rotated.context_data["access_code"]
+        self.assertNotEqual(new_code, code)
+        self.assertContains(rotated, new_code)
+        self.assertNotContains(rotated, code)
+        self.assertEqual(rotated.context_data["continue_url"], api_url)
+        self.assertEqual(self.login(code).status_code, 401)
+        self.assertEqual(self.get("products/", token=old_token).status_code, 401)
+        self.assertEqual(self.login(new_code).status_code, 200)
+        with tenant_context(self.a):
+            access.refresh_from_db()
+            self.assertEqual(access.code_digest, digest(new_code))
+        self.assertNotContains(self.web.get(api_url, HTTP_HOST="shop-a.test"), new_code)
+
+    def test_cashier_cannot_generate_or_reveal_admin_access_code(self):
+        from django.contrib.auth.models import Permission
+
+        with tenant_context(self.a):
+            cashier = get_user_model().objects.create_user(
+                username="shop-cashier", role="CASHIER", is_staff=True,
+            )
+            cashier.user_permissions.add(*Permission.objects.filter(
+                content_type__app_label="storefront",
+            ))
+            self.web.force_login(cashier)
+            access = WholesaleAccess.objects.get(pk=self.access_id)
+            initial_digest = access.code_digest
+        url = f"/admin/storefront/wholesaleaccess/{self.access_id}/change/"
+        response = self.web.post(url, {
+            "approved": "on", "rotate_access_code": "on", "_save": "Save",
+        }, HTTP_HOST="shop-a.test")
+        self.assertEqual(response.status_code, 403)
+        self.assertNotContains(response, self.code, status_code=403)
+        with tenant_context(self.a):
+            access.refresh_from_db()
+            self.assertEqual(access.code_digest, initial_digest)

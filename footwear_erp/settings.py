@@ -78,6 +78,7 @@ TENANT_APPS = (
     "sales",
     "purchasing",
     "viber_integration",
+    "storefront",
 )
 
 INSTALLED_APPS = list(SHARED_APPS) + [app for app in TENANT_APPS if app not in SHARED_APPS]
@@ -323,3 +324,9 @@ SIMPLE_JWT = {
     "CHECK_REVOKE_TOKEN": True,
     "CHECK_USER_IS_ACTIVE": True,
 }
+
+# CHUE public storefront origins are allowed only for /api/shop/ via the
+# storefront CORS signal; do not add the public site to the staff API whitelist.
+SHOP_FRONTEND_ORIGINS = env.list("SHOP_FRONTEND_ORIGINS", default=[])
+if DEBUG:
+    SHOP_FRONTEND_ORIGINS += ["http://localhost:5174", "http://127.0.0.1:5174"]

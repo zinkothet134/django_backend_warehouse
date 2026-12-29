@@ -1,0 +1,45 @@
+{% extends "admin/base_site.html" %}
+{% load static i18n %}
+
+{% block extrastyle %}
+  {{ block.super }}
+  <link rel="stylesheet" href="{% static 'storefront/access-code.css' %}">
+{% endblock %}
+
+{% block extrahead %}
+  {{ block.super }}
+  <script src="{% static 'storefront/access-code.js' %}" defer></script>
+{% endblock %}
+
+{% block content %}
+<section class="chue-code-card" aria-labelledby="chue-access-title">
+  <div class="chue-code-heading">
+    <span class="chue-code-state" aria-hidden="true">✓</span>
+    <div>
+      <h2 id="chue-access-title">Access code generated</h2>
+      <p lang="my">လက်ကားဖောက်သည်အတွက် Access Code ထုတ်ပေးပြီးပါပြီ။</p>
+    </div>
+  </div>
+  <dl class="chue-code-details">
+    <div><dt>Customer / ဖောက်သည်</dt><dd>{{ customer_name }}</dd></div>
+    <div><dt>Status / အခြေအနေ</dt><dd>{% if approved %}Approved{% else %}Not approved{% endif %}</dd></div>
+  </dl>
+  {% if not approved %}
+    <p class="chue-code-warning" role="status">This code cannot be used until the customer is approved.</p>
+  {% endif %}
+  <label for="chue-access-code">Private Access Code</label>
+  <div class="chue-code-actions">
+    <input type="text" id="chue-access-code" value="{{ access_code }}" readonly
+           autocomplete="off" autocapitalize="off" spellcheck="false" dir="ltr">
+    <button type="button" id="chue-copy-code" class="button default">Copy Access Code</button>
+  </div>
+  <p id="chue-copy-status" role="status" aria-live="polite"></p>
+  <p class="chue-code-warning">
+    <strong>Shown only after saving.</strong> Copy the code before leaving. Do not refresh this page;
+    resubmitting the save can generate a different code. Share it privately with this customer.
+    <br><span lang="my">ဤစာမျက်နှာမှ မထွက်မီ Code ကူးယူပြီး ဖောက်သည်ထံ သီးသန့်ပေးပို့ပါ။ Refresh မလုပ်ပါနှင့်။</span>
+  </p>
+  <p class="chue-code-note">The previous access code and sessions are no longer valid.</p>
+  <a href="{{ continue_url }}" class="button" id="chue-finish-code">Done / ပြီးပါပြီ</a>
+</section>
+{% endblock %}

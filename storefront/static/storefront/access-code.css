@@ -1,0 +1,44 @@
+/* Match Django Admin's light and dark themes without modifying global styles. */
+.chue-code-card {
+    max-width: 760px;
+    box-sizing: border-box;
+    border: 1px solid var(--hairline-color, #d8dce0);
+    border-radius: 12px;
+    background: var(--body-bg, #fff);
+    color: var(--body-fg, #252c30);
+    padding: clamp(20px, 4vw, 32px);
+}
+.chue-code-card p { line-height: 1.65; margin: 10px 0; }
+.chue-code-heading { display: flex; gap: 14px; align-items: flex-start; }
+.chue-code-heading h2 { font-size: 22px; margin: 0; font-weight: 700; }
+.chue-code-state {
+    flex: 0 0 36px; height: 36px; display: grid; place-items: center;
+    color: #16734c; background: #dff5e9; border-radius: 50%; font-size: 23px;
+}
+.chue-code-details {
+    margin: 20px 0; display: grid; grid-template-columns: 1fr 1fr; gap: 16px;
+    padding: 16px; background: var(--darkened-bg, #f5f7f8); border-radius: 8px;
+}
+.chue-code-details dt { font-size: 12px; color: var(--body-quiet-color, #555); }
+.chue-code-details dd { margin: 5px 0 0; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+.chue-code-card label { display: block; font-weight: 600; margin-bottom: 8px; }
+.chue-code-actions { display: flex; gap: 8px; align-items: stretch; }
+.chue-code-actions #chue-access-code {
+    box-sizing: border-box; flex: 1; width: 100%; min-width: 0; height: 48px;
+    padding: 10px 12px; border: 1px solid var(--border-color, #b7c4bd);
+    border-radius: 6px; background: var(--body-bg, #fff); color: var(--body-fg, #222);
+    font: 15px ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+.chue-code-actions button { flex-shrink: 0; margin: 0; min-height: 48px; background: #175745; color: white; font-weight: 600; }
+#chue-copy-status { min-height: 22px; font-weight: 600; }
+.chue-code-warning {
+    border-left: 3px solid #bd862b; padding: 10px 14px; border-radius: 4px;
+    background: var(--darkened-bg, #f7f6f2);
+}
+.chue-code-note { color: var(--body-quiet-color, #666); }
+#chue-finish-code { display: inline-block; margin-top: 10px; padding: 12px 18px; }
+@media (max-width: 620px) {
+    .chue-code-actions { flex-direction: column; }
+    .chue-code-details { grid-template-columns: 1fr; }
+    .chue-code-actions button { width: 100%; }
+}
