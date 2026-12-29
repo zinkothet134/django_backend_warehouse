@@ -84,9 +84,19 @@ class ProductVariant(models.Model):
 
     )
     wholesale_price = models.DecimalField(max_digits=10, decimal_places=2)
+    online_wholesale_pack_size = models.PositiveSmallIntegerField(
+        default=0, choices=[(0, "Not configured"), (4, "4 pairs"), (5, "5 pairs"), (6, "6 pairs")],
+        help_text="Pairs per bundle for online wholesale orders only. 0 blocks online wholesale ordering. Prices and stock remain per pair.",
+    )
     retail_price = models.DecimalField(max_digits=10, decimal_places=2)
     is_active = models.BooleanField(default=True)
 
+
+    class Meta:
+        constraints = [models.CheckConstraint(
+            check=models.Q(online_wholesale_pack_size__in=(0, 4, 5, 6)),
+            name="products_online_wholesale_pack_valid",
+        )]
 
     def __str__(self):
         attr_string = ", ".join([str(av.value) for av in self.attribute_values.all()])

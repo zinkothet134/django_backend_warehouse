@@ -1,5 +1,6 @@
 # products/admin.py
 from django.contrib import admin
+from django.core.exceptions import PermissionDenied
 from .models import Category, Brand, Product, ProductVariant, Attribute, AttributeValue
 
 # --- 1. Basic Models ---
@@ -26,11 +27,18 @@ class AttributeValueAdmin(admin.ModelAdmin):
     search_fields = ('value',) 
 
 # --- 3. Product & Variant Management ---
+def can_set_bundle(request):
+    return request.user.is_active and (request.user.is_superuser or getattr(request.user, "role", None) == "ADMIN")
+
+
 class ProductVariantInline(admin.TabularInline):
     model = ProductVariant
     extra = 1
     # Replaces the clunky default ManyToMany UI with a sleek, searchable dropdown
     autocomplete_fields = ['attribute_values']
+
+    def get_readonly_fields(self, request, obj=None):
+        return super().get_readonly_fields(request, obj) + (() if can_set_bundle(request) else ("online_wholesale_pack_size",))
 
 @admin.register(Product)
 class ProductAdmin(admin.ModelAdmin):
@@ -45,8 +53,38 @@ class ProductVariantAdmin(admin.ModelAdmin):
     Providing a dedicated variant view is highly recommended. It allows store managers 
     to filter, search, and update prices for specific SKUs without opening the parent product.
     """
-    list_display = ('sku', 'product', 'display_attributes', 'cost_price', 'wholesale_price', 'retail_price', 'is_active')
-    list_filter = ('is_active', 'product__category')
+    list_display = ('sku', 'product', 'display_attributes', 'cost_price', 'wholesale_price', 'retail_price', 'online_wholesale_pack_size', 'is_active')
+    list_filter = ('is_active', 'product__category', 'online_wholesale_pack_size')
+    actions = ["pack_four", "pack_five", "pack_six", "pack_unconfigured"]
+
+    def get_readonly_fields(self, request, obj=None):
+        return super().get_readonly_fields(request, obj) + (() if can_set_bundle(request) else ("online_wholesale_pack_size",))
+
+    def has_bundle_permission(self, request):
+        return can_set_bundle(request) and self.has_change_permission(request)
+
+    def _set_bundle(self, request, queryset, size):
+        if not self.has_bundle_permission(request):
+            raise PermissionDenied()
+        count = queryset.update(online_wholesale_pack_size=size)
+        self.message_user(request, f"{count} SKU(s): online wholesale bundle size set to {size}.")
+
+    @admin.action(permissions=["bundle"], description="Set wholesale bundle: 4 pairs (၄ ရံ)")
+    def pack_four(self, request, queryset):
+        self._set_bundle(request, queryset, 4)
+
+    @admin.action(permissions=["bundle"], description="Set wholesale bundle: 5 pairs (၅ ရံ)")
+    def pack_five(self, request, queryset):
+        self._set_bundle(request, queryset, 5)
+
+    @admin.action(permissions=["bundle"], description="Set wholesale bundle: 6 pairs (၆ ရံ)")
+    def pack_six(self, request, queryset):
+        self._set_bundle(request, queryset, 6)
+
+    @admin.action(permissions=["bundle"], description="Clear bundle size (disable online wholesale orders)")
+    def pack_unconfigured(self, request, queryset):
+        self._set_bundle(request, queryset, 0)
+
     search_fields = ('sku', 'barcode', 'product__name')
     
     # Creates a side-by-side selection box when editing a variant directly

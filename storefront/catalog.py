@@ -28,7 +28,11 @@ def search_products(products, search):
 
 def with_catalog_data(products):
     stock_exists = Stock.objects.filter(variant_id=OuterRef("pk"), location__is_active=True, quantity_on_hand__gt=0)
-    variants = active_variants().annotate(in_stock=Exists(stock_exists)).prefetch_related(
+    bundle_stock = Stock.objects.filter(
+        variant_id=OuterRef("pk"), location__is_active=True,
+        quantity_on_hand__gte=OuterRef("online_wholesale_pack_size"),
+    )
+    variants = active_variants().annotate(in_stock=Exists(stock_exists), bundle_in_stock=Exists(bundle_stock)).prefetch_related(
         "attribute_values__attribute"
     ).order_by("sku", "pk")
     return products.select_related("brand", "category").annotate(
@@ -45,7 +49,9 @@ def project_product(product, wholesale):
             "attributes": [{"name": item.attribute.name, "value": item.value}
                            for item in sorted(variant.attribute_values.all(), key=lambda item: (item.attribute.name, item.value))],
             "unit_price": format(price, ".2f") if price > 0 else None,
-            "in_stock": bool(variant.in_stock),
+            "in_stock": bool(variant.in_stock) if not wholesale else (
+                variant.online_wholesale_pack_size in (4, 5, 6) and bool(variant.bundle_in_stock)),
+            **({"pack_size": variant.online_wholesale_pack_size} if wholesale else {}),
         })
     return {
         "id": product.pk,

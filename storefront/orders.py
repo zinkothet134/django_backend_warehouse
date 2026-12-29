@@ -28,10 +28,17 @@ class ReviewRequired(APIException):
     default_code = "review_required"
 
 
+class BundleRequired(ReviewRequired):
+    default_detail = {"bundle": "Wholesale bundle size or quantity changed. Select whole bundles again."}
+    default_code = "bundle_required"
+
+
 class LineInput(serializers.Serializer):
     variant = serializers.IntegerField(min_value=1, max_value=9223372036854775807)
     quantity = serializers.IntegerField(min_value=1, max_value=1000)
     unit_price = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal("0.01"))
+    # Optional for older receipt retries. New wholesale requests must specify it.
+    pack_size = serializers.IntegerField(required=False, min_value=4, max_value=6)
 
 
 class RequestInput(serializers.Serializer):
@@ -64,7 +71,7 @@ def receipt(order):
     return {"reference": str(order.reference), "number": order.pk, "status": order.status}
 
 
-def review_lines(config, records, mode, lock=False):
+def review_lines(config, records, mode, lock=False, existing_order=False):
     variants = ProductVariant.objects.filter(pk__in=[r["variant"] for r in records],
         is_active=True, product_id__in=visible_products(config).values("pk")).select_related("product").order_by("pk")
     if lock:
@@ -75,6 +82,16 @@ def review_lines(config, records, mode, lock=False):
         v = by_id.get(row["variant"])
         if not v:
             raise ReviewRequired()
+        # Legacy pending requests were accepted before bundles existed. Preserve
+        # their original pair quantities. New requests must match the live SKU
+        # configuration on both submission and approval.
+        bundle = None
+        if mode == "wholesale" and (not existing_order or "pack_size" in row):
+            bundle = v.online_wholesale_pack_size
+            if bundle not in (4, 5, 6) or row.get("pack_size") != bundle or row["quantity"] % bundle:
+                raise BundleRequired()
+        elif mode == "retail" and "pack_size" in row:
+            raise BundleRequired()
         price = v.wholesale_price if mode == "wholesale" else v.retail_price
         if price <= 0 or price != Decimal(row["unit_price"]):
             raise ReviewRequired()
@@ -83,7 +100,8 @@ def review_lines(config, records, mode, lock=False):
             raise ReviewRequired("Insufficient stock for one or more items.")
         total += price * row["quantity"]
         lines.append({"variant": v.pk, "sku": v.sku, "product_name": v.product.name,
-                      "quantity": row["quantity"], "unit_price": format(price, ".2f")})
+                      "quantity": row["quantity"], "unit_price": format(price, ".2f"),
+                      **({"pack_size": bundle} if bundle else {})})
     if not Decimal("0") < total <= Decimal("99999999.99"):
         raise ValidationError("Order total is outside supported limits.")
     return lines, total
@@ -112,7 +130,7 @@ class SubmitOrder(ShopView):
             return Response(receipt(prior))
         if not config.orders_enabled:
             raise PermissionDenied("Online orders are disabled.")
-        lines, total = review_lines(config, data["lines"], mode)
+        lines, total = review_lines(config, data["lines"], mode, lock=True)
         order = OnlineOrder.objects.create(reference=data["reference"], fingerprint=fp,
             price_type=mode, customer_name=data["customer_name"], customer_phone=data["customer_phone"],
             customer_address=data["customer_address"], wholesale_access=access, lines=lines, total=total)
@@ -194,7 +212,7 @@ class ReviewOrder(StaffOrders):
                 access = WholesaleAccess.objects.select_for_update().filter(pk=order.wholesale_access_id, approved=True).first()
                 if not access:
                     raise ReviewRequired("Wholesale approval was revoked.")
-            lines, total = review_lines(config, order.lines, order.price_type, lock=True)
+            lines, total = review_lines(config, order.lines, order.price_type, lock=True, existing_order=True)
             if total != order.total:
                 raise ReviewRequired()
             # Explicitly unpaid. Do NOT let OrderSerializer's omitted amount_paid

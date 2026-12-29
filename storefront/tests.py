@@ -34,7 +34,7 @@ class StorefrontTests(TransactionTestCase):
             category = Category.objects.create(name="Footwear")
             self.product = Product.objects.create(name="ဖိနပ်", brand=brand, category=category)
             self.sku = ProductVariant.objects.create(product=self.product, sku="SECRET-SKU", barcode="PRIVATE-BARCODE",
-                cost_price="4321", wholesale_price="8000", retail_price="10000")
+                cost_price="4321", wholesale_price="8000", retail_price="10000", online_wholesale_pack_size=4)
             self.unpriced = ProductVariant.objects.create(product=self.product, sku="UNPRICED", cost_price="6", wholesale_price="0", retail_price="0")
             ProductVariant.objects.create(product=self.product, sku="INACTIVE", is_active=False, wholesale_price="3", retail_price="4")
             attr = Attribute.objects.create(name="Size")
@@ -350,7 +350,7 @@ class StorefrontTests(TransactionTestCase):
         admin = self.online_setup()
         token = self.login().data["token"]
         data = self.online_payload(price_type="wholesale")
-        data["lines"][0]["unit_price"] = "8000.00"
+        data["lines"][0].update(unit_price="8000.00", quantity=4, pack_size=4)
         r = self.online_submit(data, token)
         self.assertEqual(r.status_code, 201, r.content)
         pk = r.data["number"]
@@ -370,7 +370,7 @@ class StorefrontTests(TransactionTestCase):
         admin = self.online_setup()
         token = self.login().data["token"]
         data = self.online_payload(price_type="wholesale")
-        data["lines"][0]["unit_price"] = "8000.00"
+        data["lines"][0].update(unit_price="8000.00", quantity=4, pack_size=4)
         response = self.online_submit(data, token)
         self.assertEqual(response.status_code, 201, response.content)
         pk = response.data["number"]
@@ -386,4 +386,119 @@ class StorefrontTests(TransactionTestCase):
             order = Order.objects.get()
             self.assertEqual(order.customer_id, account)
             self.assertEqual(order.order_type, "WHOLESALE")
-            self.assertEqual(order.total_amount, 16000)
+            self.assertEqual(order.total_amount, 32000)
+            self.assertEqual(Stock.objects.get(variant=self.sku).quantity_on_hand, 0)
+
+    def test_online_wholesale_bundle_quantity_and_catalog(self):
+        from .models import OnlineOrder
+        self.online_setup()
+        token = self.login().data["token"]
+        for size in (4, 5, 6):
+            with self.subTest(size=size):
+                with tenant_context(self.a):
+                    ProductVariant.objects.filter(pk=self.sku.pk).update(online_wholesale_pack_size=size)
+                    Stock.objects.filter(variant=self.sku).update(quantity_on_hand=20)
+                details = self.get(f"products/{self.product.pk}/", token).data["product"]
+                variant = next(v for v in details["variants"] if v["id"] == self.sku.pk)
+                self.assertEqual(variant["pack_size"], size)
+                self.assertTrue(variant["in_stock"])
+                for quantity, declared_size in [(1, size), (size+1, size), (size, None), (size, 4 if size != 4 else 5)]:
+                    row = {"variant": self.sku.pk, "quantity": quantity, "unit_price": "8000.00"}
+                    if declared_size is not None:
+                        row["pack_size"] = declared_size
+                    r = self.online_submit(self.online_payload(price_type="wholesale", lines=[row]), token)
+                    self.assertEqual(r.status_code, 409, r.content)
+                    self.assertIn("bundle", r.data)
+                payload = self.online_payload(price_type="wholesale", lines=[
+                    {"variant": self.sku.pk, "quantity": size*2, "unit_price": "8000.00", "pack_size": size}
+                ])
+                r = self.online_submit(payload, token)
+                self.assertEqual(r.status_code, 201, r.content)
+                with tenant_context(self.a):
+                    order = OnlineOrder.objects.get(pk=r.data["number"])
+                    self.assertEqual(order.total, size*2*8000)
+                    self.assertEqual(order.lines[0]["quantity"], size*2)
+                    self.assertEqual(order.lines[0]["pack_size"], size)
+                    self.assertEqual(Stock.objects.get(variant=self.sku).quantity_on_hand, 20)
+                    self.assertEqual(Order.objects.count(), 0)
+
+    def test_online_wholesale_unconfigured_and_not_enough_for_bundle(self):
+        self.online_setup()
+        token = self.login().data["token"]
+        for size in (0, 6):
+            with tenant_context(self.a):
+                ProductVariant.objects.filter(pk=self.sku.pk).update(online_wholesale_pack_size=size)
+            details = self.get(f"products/{self.product.pk}/", token).data["product"]
+            variant = next(v for v in details["variants"] if v["id"] == self.sku.pk)
+            self.assertFalse(variant["in_stock"])
+            r = self.online_submit(self.online_payload(price_type="wholesale", lines=[
+                {"variant": self.sku.pk, "quantity": 6, "unit_price": "8000.00", "pack_size": 6}
+            ]), token)
+            self.assertEqual(r.status_code, 409, r.content)
+        # Public retail is unchanged and still allows one pair.
+        r = self.online_submit(self.online_payload(lines=[
+            {"variant": self.sku.pk, "quantity": 1, "unit_price": "10000.00"}
+        ]))
+        self.assertEqual(r.status_code, 201, r.content)
+
+    def test_online_wholesale_pack_change_does_not_break_retry_or_mutate_stock(self):
+        from .models import OnlineOrder
+        admin = self.online_setup()
+        token = self.login().data["token"]
+        payload = self.online_payload(price_type="wholesale", lines=[
+            {"variant": self.sku.pk, "quantity": 4, "unit_price": "8000.00", "pack_size": 4}
+        ])
+        r = self.online_submit(payload, token)
+        self.assertEqual(r.status_code, 201, r.content)
+        with tenant_context(self.a):
+            ProductVariant.objects.filter(pk=self.sku.pk).update(online_wholesale_pack_size=5)
+        self.assertEqual(self.online_submit(payload, token).data, r.data)
+        self.web.force_authenticate(user=admin)
+        self.assertEqual(self.online_review(r.data["number"]).status_code, 409)
+        with tenant_context(self.a):
+            self.assertEqual(Order.objects.count(), 0)
+            self.assertEqual(OnlineOrder.objects.get(pk=r.data["number"]).status, "PENDING")
+            self.assertEqual(Stock.objects.get(variant=self.sku).quantity_on_hand, 4)
+
+    def test_existing_pending_wholesale_request_keeps_original_pair_quantity(self):
+        from .models import OnlineOrder
+        import uuid
+        admin = self.online_setup()
+        with tenant_context(self.a):
+            ProductVariant.objects.filter(pk=self.sku.pk).update(online_wholesale_pack_size=0)
+            order = OnlineOrder.objects.create(reference=uuid.uuid4(), fingerprint="legacy",
+                price_type="wholesale", customer_name="Private customer", customer_phone="090000001",
+                customer_address="Mandalay", wholesale_access_id=self.access_id, total=16000,
+                lines=[{"variant": self.sku.pk, "sku": self.sku.sku, "product_name": self.product.name,
+                        "quantity": 2, "unit_price": "8000.00"}])
+        self.web.force_authenticate(user=admin)
+        r = self.online_review(order.pk)
+        self.assertEqual(r.status_code, 200, r.content)
+        with tenant_context(self.a):
+            self.assertEqual(Order.objects.get().total_amount, 16000)
+            self.assertEqual(Stock.objects.get(variant=self.sku).quantity_on_hand, 2)
+
+    def test_bundle_admin_bulk_action_updates_only_pack_and_requires_admin(self):
+        from unittest.mock import patch
+        from django.contrib import admin
+        from django.core.exceptions import PermissionDenied
+        from products.admin import ProductVariantAdmin
+        with tenant_context(self.a):
+            staff = get_user_model().objects.create_superuser(
+                username="pack-admin", email="pack@example.test", password="test-only-password", role="ADMIN")
+            request = RequestFactory().post("/")
+            request.user = staff
+            panel = ProductVariantAdmin(ProductVariant, admin.site)
+            queryset = ProductVariant.objects.filter(pk=self.sku.pk)
+            original = queryset.values("sku", "product_id", "cost_price", "retail_price", "wholesale_price").get()
+            with patch.object(panel, "message_user"):
+                panel.pack_six(request, queryset)
+            self.assertEqual(queryset.get().online_wholesale_pack_size, 6)
+            self.assertEqual(queryset.values(*original.keys()).get(), original)
+            self.assertEqual(Stock.objects.get(variant=self.sku).quantity_on_hand, 4)
+            self.assertEqual(self.unpriced.online_wholesale_pack_size, 0)
+            request.user = get_user_model().objects.create_user(username="pack-cashier", is_staff=True, role="CASHIER")
+            self.assertIn("online_wholesale_pack_size", panel.get_readonly_fields(request))
+            with self.assertRaises(PermissionDenied):
+                panel.pack_four(request, queryset)
+            self.assertEqual(queryset.get().online_wholesale_pack_size, 6)
