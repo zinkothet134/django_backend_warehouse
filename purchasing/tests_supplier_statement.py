@@ -344,3 +344,99 @@ class SupplierStatementTests(TransactionTestCase):
             self.assertEqual(self.centre_post(good,role="pos-admin").status_code,201)
             self.assertEqual(po.balance_due,D("9902.50"))
             self.assertEqual(SupplierPaymentBatch.objects.count(),1)
+
+    def test_payable_dashboard_buckets_and_current_balance_rules(self):
+        from .payable_dashboard import SupplierPayableDashboard
+        with tenant_context(self.tenants[0]):
+            overdue, today, upcoming, undated, settled = [self.order() for _ in range(5)]
+            for po, due in ((overdue, self.today-timedelta(days=3)), (today, self.today),
+                            (upcoming, self.today+timedelta(days=4)), (settled, self.today-timedelta(days=9))):
+                PurchaseOrder.objects.filter(pk=po.pk).update(payment_due_date=due)
+            self.payment(overdue,"2000.50")
+            self.payment(settled,"10002.50")
+            self.order(verified=False)
+            self.order(status="DRAFT")
+            self.order(status="CANCELLED")
+            self.paper("OPENING","0","5000","5000",self.today-timedelta(days=1))
+            self.paper("PAYMENT","5000","-1000","4000",self.today,"BANK")
+            response = self.request(SupplierPayableDashboard, data={"start":self.today.isoformat(),"end":self.today.isoformat()})
+            self.assertEqual(response.status_code,200,response.data)
+            s=response.data["summary"]
+            self.assertEqual(s["overdue"],"8002.00")
+            self.assertEqual(s["due_today"],"10002.50")
+            self.assertEqual(s["upcoming"],"10002.50")
+            self.assertEqual(s["undated_po"],"10002.50")
+            self.assertEqual(s["opening_due"],"4000.00")
+            self.assertEqual(s["total_due"],"42009.50")
+            self.assertEqual(s["undated_total"],"14002.50")
+            self.assertEqual(s["unverified_po_count"],1)
+            self.assertEqual(s["overdue_po_count"],1)
+            self.assertEqual(s["open_po_count"],4)
+            self.assertEqual(s["period_paid"],"13003.00")
+            self.assertEqual(response.data["open_orders"][0]["days_overdue"],3)
+            self.assertEqual({p["id"] for p in response.data["open_orders"]},{overdue.pk,today.pk,upcoming.pk,undated.pk})
+            self.assertEqual(response["Cache-Control"],"private, no-store")
+            supplier = next(r for r in response.data["suppliers"] if r["id"]==1)
+            from .opening_balance import balances
+            self.assertEqual(D(supplier["total_due"]),balances(Supplier.objects.get(pk=1))[2])
+            # A historical period never reinterprets current payable as a past balance.
+            historical = (self.today-timedelta(days=20)).isoformat()
+            old = self.request(SupplierPayableDashboard,data={"start":historical,"end":historical}).data
+            self.assertEqual(old["summary"]["total_due"],s["total_due"])
+            self.assertEqual(old["summary"]["period_paid"],"0.00")
+
+    def test_payable_dashboard_multi_po_allocations_count_only_once(self):
+        from .payable_dashboard import SupplierPayableDashboard
+        from .models import SupplierPaymentBatch
+        with tenant_context(self.tenants[0]):
+            first, second = self.order(), self.order()
+            self.paper("OPENING","0","5000","5000",self.today-timedelta(days=2))
+            result=self.centre_post(self.centre_payload([(first,"1000.25"),(second,"2000.50")],"500.25","5000.00",method="KPAY"))
+            self.assertEqual(result.status_code,201,result.data)
+            # Historical acknowledgement is part of the current PO balance but not period payments.
+            SupplierPayment.objects.create(purchase_order=first,amount=D("100"),paid_on=self.today,method="CASH",reference=str(uuid4()),is_opening_record=True)
+            SupplierPayment.objects.create(purchase_order=second,amount=D("50"),paid_on=self.today-timedelta(days=1),method="BANK",reference=str(uuid4()))
+            r=self.request(SupplierPayableDashboard,data={"start":self.today.isoformat(),"end":self.today.isoformat()})
+            self.assertEqual(r.status_code,200,r.data)
+            s=r.data["summary"]
+            self.assertEqual(s["period_po_paid"],"3000.75")
+            self.assertEqual(s["period_opening_paid"],"500.25")
+            self.assertEqual(s["period_paid"],"3501.00")
+            self.assertEqual(s["excluded_legacy_paid"],"100.00")
+            methods={m["method"]:m for m in r.data["payment_methods"]}
+            self.assertEqual(methods["KPAY"]["total_paid"],"3501.00")
+            self.assertEqual(methods["CASH"]["total_paid"],"0.00")
+            self.assertEqual(methods["BANK"]["total_paid"],"0.00")
+            self.assertEqual(SupplierPaymentBatch.objects.count(),1)
+            self.assertEqual(SupplierPayment.objects.count(),4)
+            self.assertEqual(SupplierOpeningBalanceEntry.objects.count(),2)
+
+    def test_payable_dashboard_permission_dates_and_tenant_scope(self):
+        from .payable_dashboard import SupplierPayableDashboard
+        with tenant_context(self.tenants[0]):
+            self.order()
+            self.assertEqual(self.request(SupplierPayableDashboard,role="cashier").status_code,403)
+            self.assertEqual(self.request(SupplierPayableDashboard,data={"start":"2020-02-01","end":"2020-01-01"}).status_code,400)
+            self.assertEqual(self.request(SupplierPayableDashboard,data={"start":"2020-01-01","end":"2022-01-01"}).status_code,400)
+            future=(self.today+timedelta(days=1)).isoformat()
+            self.assertEqual(self.request(SupplierPayableDashboard,data={"end":future}).status_code,400)
+            self.assertEqual(self.request(SupplierPayableDashboard).data["summary"]["total_due"],"10002.50")
+            self.assertEqual(self.request(SupplierPayableDashboard,"post").status_code,405)
+        with tenant_context(self.tenants[1]):
+            r=self.request(SupplierPayableDashboard)
+            self.assertEqual(r.status_code,200,r.data)
+            self.assertEqual(r.data["summary"]["total_due"],"0.00")
+            self.assertEqual(r.data["open_orders"],[])
+            self.assertEqual(r.data["business_name"],"Shop b")
+
+    def test_payable_dashboard_no_supplier_or_po_list_limit(self):
+        from .payable_dashboard import SupplierPayableDashboard
+        with tenant_context(self.tenants[0]):
+            Supplier.objects.bulk_create([Supplier(pk=1000+i,name=f"Supplier {i}",email=f"new{i}@example.test") for i in range(101)])
+            for _ in range(102):
+                self.order()
+            r=self.request(SupplierPayableDashboard)
+            self.assertEqual(r.status_code,200,r.data)
+            self.assertEqual(len(r.data["suppliers"]),103)
+            self.assertEqual(len(r.data["open_orders"]),102)
+            self.assertEqual(r.data["summary"]["po_due"],"1020255.00")

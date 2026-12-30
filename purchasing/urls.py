@@ -7,12 +7,14 @@ from .receiving import PurchaseOrderReceiving
 from .statement import SupplierStatement, SupplierProof, SupplierStatementChoices, SupplierSelectedStatement
 
 from .payment_centre import SupplierPaymentCentre, SupplierBatchProof
+from .payable_dashboard import SupplierPayableDashboard
 
 router = DefaultRouter()
 router.register(r'suppliers', SupplierViewSet, basename='supplier')
 router.register(r'purchase-orders', PurchaseOrderViewSet, basename='purchase-order')
 
 urlpatterns = [
+    path("payable-dashboard/", SupplierPayableDashboard.as_view(), name="supplier-payable-dashboard"),
     path("suppliers/<int:supplier_id>/payment-centre/", SupplierPaymentCentre.as_view(), name="supplier-payment-centre"),
     path("suppliers/<int:supplier_id>/payment-centre/<int:batch_id>/proof/", SupplierBatchProof.as_view(), name="supplier-batch-proof"),
     path("suppliers/<int:supplier_id>/statement/choices/", SupplierStatementChoices.as_view(), name="supplier-statement-choices"),
