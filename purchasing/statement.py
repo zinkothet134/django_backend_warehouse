@@ -7,13 +7,13 @@ from zoneinfo import ZoneInfo
 
 from django.db import connection, transaction
 from django.db.models import Q
-from django.http import HttpResponse
+from django.http import HttpResponse, Http404
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django_tenants.utils import get_public_schema_name
 from PIL import Image, ImageOps, UnidentifiedImageError
 from rest_framework import serializers
-from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.exceptions import APIException, PermissionDenied, ValidationError
 from rest_framework.parsers import MultiPartParser, FormParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -22,7 +22,7 @@ from rest_framework.views import APIView
 from customers.branding import current_branding
 from .models import (
     Supplier, PurchaseOrder, SupplierPayment, SupplierOpeningBalanceEntry,
-    SupplierPaymentProof, ZERO,
+    SupplierPaymentProof, SupplierPaymentBatch, ZERO,
 )
 from .opening_balance import PAYABLE_STATUSES
 from .serializers import is_business_admin
@@ -86,6 +86,9 @@ def build_statement(supplier_id, start=None, end=None, *, selected_ids=None, inc
         proof_filter |= Q(opening_payment__supplier_id=supplier_id)
     proof_pairs = SupplierPaymentProof.objects.filter(proof_filter).values_list("payment_id", "opening_payment_id")
     proofs = {("po", p) if p is not None else ("opening", o) for p, o in proof_pairs}
+    batch_details = {pk: (ref or f"Transfer #{pk}", bool(digest)) for pk, ref, digest in
+        SupplierPaymentBatch.objects.filter(supplier=supplier).values_list("pk", "external_reference", "image_digest")}
+    batch_proofs = {pk for pk, item in batch_details.items() if item[1]}
     events, details, unverified, excluded_payments = [], [], [], []
     current_po = ZERO
     current_opening = sum((e.delta for e in entries), ZERO)
@@ -96,8 +99,8 @@ def build_statement(supplier_id, start=None, end=None, *, selected_ids=None, inc
     for entry in entries:
         if entry.kind == "PAYMENT":
             event("OPENING_PAYMENT", entry.as_of, entry.delta, payment_id=entry.pk,
-                  proof_kind="opening", proof_available=("opening", entry.pk) in proofs,
-                  method=entry.payment_method, reference=str(entry.reference))
+                  proof_kind="opening", proof_available=(("opening", entry.pk) in proofs or entry.batch_id in batch_proofs),
+                  method=entry.payment_method, reference=batch_details.get(entry.batch_id, (str(entry.reference), False))[0])
         else:
             event("PAPER_ADJUSTMENT", entry.as_of, entry.delta,
                   reference=f"Opening #{entry.pk}")
@@ -121,7 +124,7 @@ def build_statement(supplier_id, start=None, end=None, *, selected_ids=None, inc
             else:
                 event("PO_PAYMENT", payment.paid_on, -payment.amount, po_id=po.pk,
                       payment_id=payment.pk, proof_kind="po", method=payment.method,
-                      reference=payment.reference, proof_available=("po", payment.pk) in proofs)
+                      reference=batch_details.get(payment.batch_id, (payment.reference, False))[0], proof_available=(("po", payment.pk) in proofs or payment.batch_id in batch_proofs))
         for claim in po.claim_settlements.all():
             event("RETURN_ALLOWANCE", day(claim.created_at), -claim.allowance,
                   po_id=po.pk, reference=f"Return #{claim.pk}")
@@ -275,6 +278,36 @@ def clean_image(upload):
         raise ValidationError({"image": "Invalid or oversized image. Use a normal JPEG, PNG or WebP screenshot."})
 
 
+class ProofConflict(APIException):
+    status_code = 409
+    default_detail = "A different proof already exists. It has not been overwritten."
+
+
+def attach_batch_proof(batch, image, user):
+    """Caller holds the batch row lock (or has just inserted it)."""
+    digest = sha256(image).hexdigest()
+    if batch.image_digest:
+        if batch.image_digest != digest:
+            raise ProofConflict()
+        return False
+    batch.image_jpeg = image
+    batch.image_digest = digest
+    batch.proof_recorded_by = str(user)[:255]
+    batch.proof_recorded_at = timezone.now()
+    batch.save(update_fields=["image_jpeg", "image_digest", "proof_recorded_by", "proof_recorded_at"])
+    return True
+
+
+def batch_proof(batch):
+    if not batch.image_jpeg:
+        raise Http404("Payment proof not attached.")
+    response = HttpResponse(bytes(batch.image_jpeg), content_type="image/jpeg")
+    response["Content-Disposition"] = f'attachment; filename="supplier-transfer-{batch.pk}.jpg"'
+    response["Cache-Control"] = "private, no-store"
+    response["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
 class SupplierProof(APIView):
     """One immutable proof per actual payment; authenticated blob only."""
     permission_classes = [IsAuthenticated]
@@ -293,7 +326,11 @@ class SupplierProof(APIView):
 
     def get(self, request, supplier_id, kind, payment_id):
         require_admin(request)
-        proof = get_object_or_404(SupplierPaymentProof, **self.target(supplier_id, kind, payment_id))
+        target = self.target(supplier_id, kind, payment_id)
+        entry = next(iter(target.values()))
+        if entry.batch_id:
+            return batch_proof(get_object_or_404(SupplierPaymentBatch, pk=entry.batch_id, supplier_id=supplier_id))
+        proof = get_object_or_404(SupplierPaymentProof, **target)
         response = HttpResponse(bytes(proof.image_jpeg), content_type="image/jpeg")
         response["Content-Disposition"] = f'attachment; filename="supplier-payment-{kind}-{payment_id}.jpg"'
         response["Cache-Control"] = "private, no-store"
@@ -305,6 +342,13 @@ class SupplierProof(APIView):
         require_admin(request)
         target = self.target(supplier_id, kind, payment_id, lock=True)
         image = clean_image(request.FILES.get("image"))
+        entry = next(iter(target.values()))
+        if entry.batch_id:
+            batch = get_object_or_404(SupplierPaymentBatch.objects.select_for_update(), pk=entry.batch_id, supplier_id=supplier_id)
+            created = attach_batch_proof(batch, image, request.user)
+            response = Response({"proof_available": True}, status=201 if created else 200)
+            response["Cache-Control"] = "private, no-store"
+            return response
         digest = sha256(image).hexdigest()
         proof, created = SupplierPaymentProof.objects.get_or_create(**target, defaults={
             "image_jpeg": image, "digest": digest, "recorded_by": str(request.user)[:255]})

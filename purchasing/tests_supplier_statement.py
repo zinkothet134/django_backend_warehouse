@@ -223,3 +223,124 @@ class SupplierStatementTests(TransactionTestCase):
             self.assertFalse(rows[unknown.pk]["selectable"])
             self.assertIsNone(rows[unknown.pk]["current_due"])
             self.assertNotIn(other.pk,rows)
+
+    def centre_payload(self, orders=(), opening="0.00", expected_opening="0.00", **overrides):
+        rows = [{"po_id": po.pk, "amount": value, "expected_due": str(po.balance_due)} for po, value in orders]
+        total = sum((D(r["amount"]) for r in rows), D(opening))
+        return dict({"request_id": str(uuid4()), "total_amount": str(total), "method": "KPAY",
+            "paid_on": timezone.localdate().isoformat(), "external_reference": "",
+            "notes": "Installment", "po_allocations": rows, "opening_amount": opening,
+            "expected_opening_due": expected_opening}, **overrides)
+
+    def centre_post(self, payload, image=None, role="admin", supplier_id=1):
+        import json
+        from .payment_centre import SupplierPaymentCentre
+        data = {"payload": json.dumps(payload)}
+        if image is not None:
+            data["image"] = image
+        return self.request(SupplierPaymentCentre, "post", role=role, data=data, supplier_id=supplier_id)
+
+    def test_centre_multi_po_paper_and_statement_proof(self):
+        from .models import SupplierPaymentBatch
+        from .payment_centre import SupplierPaymentCentre, SupplierBatchProof
+        with tenant_context(self.tenants[0]):
+            first, second = self.order(), self.order()
+            self.paper("OPENING","0","5000","5000",self.today-timedelta(days=1))
+            payload = self.centre_payload([(first,"2000.25"),(second,"3000.50")],"1000.25","5000.00",external_reference="K123")
+            r = self.centre_post(payload,self.image())
+            self.assertEqual(r.status_code,201,r.data)
+            self.assertEqual(r.data["total_amount"],"6001.00")
+            self.assertTrue(r.data["proof_available"])
+            self.assertEqual(first.balance_due,D("8002.25"))
+            self.assertEqual(second.balance_due,D("7002.00"))
+            self.assertEqual(SupplierPaymentBatch.objects.count(),1)
+            self.assertEqual(SupplierPayment.objects.count(),2)
+            statement = build_statement(1,selected_ids=[first.pk,second.pk],include_opening=True)
+            payments = [e for e in statement["events"] if e["kind"] in ("PO_PAYMENT","OPENING_PAYMENT")]
+            self.assertEqual(statement["summary"]["payments"],"6001.00")
+            self.assertEqual(statement["summary"]["current_due"],"19004.00")
+            self.assertTrue(all(e["proof_available"] and e["reference"]=="K123" for e in payments))
+            for e in payments:
+                proof = self.request(SupplierProof,supplier_id=1,kind=e["proof_kind"],payment_id=e["payment_id"])
+                self.assertEqual(proof.status_code,200)
+                self.assertEqual(proof["Cache-Control"],"private, no-store")
+            self.assertEqual(self.request(SupplierBatchProof,supplier_id=1,batch_id=r.data["id"]).status_code,200)
+            self.assertEqual(self.request(SupplierPaymentCentre,supplier_id=1).data["opening_due"],"3999.75")
+            self.assertEqual(self.centre_post(payload).status_code,200)
+            self.assertEqual(self.centre_post(payload,self.image()).status_code,200)
+            self.assertEqual(self.centre_post(payload,self.image("red")).status_code,409)
+            self.assertEqual(self.centre_post(dict(payload,notes="Different")).status_code,409)
+            self.assertEqual(SupplierPayment.objects.count(),2)
+            self.assertEqual(SupplierOpeningBalanceEntry.objects.count(),2)
+
+    def test_centre_rejects_bad_allocations_atomically(self):
+        from .models import SupplierPaymentBatch
+        with tenant_context(self.tenants[0]):
+            valid=self.order()
+            bad=[self.order(status="DRAFT"),self.order(status="CANCELLED"),self.order(supplier_id=2)]
+            for po in bad:
+                self.assertEqual(self.centre_post(self.centre_payload([(valid,"100"),(po,"100")])).status_code,400)
+            unknown=self.order(verified=False)
+            base=self.centre_payload([(valid,"100")])
+            row={"po_id":unknown.pk,"amount":"100","expected_due":"100"}
+            self.assertEqual(self.centre_post(dict(base,po_allocations=[row])).status_code,400)
+            self.assertEqual(self.centre_post(dict(base,total_amount="99")).status_code,400)
+            self.assertEqual(self.centre_post(dict(base,total_amount="200",po_allocations=base["po_allocations"]*2)).status_code,400)
+            self.assertEqual(self.centre_post(dict(base,po_allocations=[dict(base["po_allocations"][0],expected_due="100")] )).status_code,409)
+            self.assertEqual(self.centre_post(self.centre_payload([(valid,"20000")])).status_code,400)
+            self.assertEqual(self.centre_post(base,SimpleUploadedFile("bad.png",b"bad")).status_code,400)
+            self.assertEqual(self.centre_post(base,role="cashier").status_code,403)
+            self.assertEqual(SupplierPaymentBatch.objects.count(),0)
+            self.assertEqual(SupplierPayment.objects.count(),0)
+
+    def test_centre_opening_only_and_later_attachment(self):
+        from .payment_centre import SupplierPaymentCentre, SupplierBatchProof
+        with tenant_context(self.tenants[0]):
+            self.paper("OPENING","0","1000","1000",self.today-timedelta(days=1))
+            payload=self.centre_payload([], "200.50","1000.00",external_reference="BANK001",method="BANK")
+            r=self.centre_post(payload)
+            self.assertEqual(r.status_code,201,r.data)
+            self.assertFalse(r.data["proof_available"])
+            self.assertEqual(self.centre_post(dict(payload,request_id=str(uuid4()))).status_code,409)
+            self.assertEqual(self.centre_post(self.centre_payload([], "10","799.50",external_reference="BANK001",method="BANK")).status_code,409)
+            args={"supplier_id":1,"batch_id":r.data["id"]}
+            self.assertEqual(self.request(SupplierBatchProof,**args).status_code,404)
+            self.assertEqual(self.request(SupplierBatchProof,"post",data={"image":self.image()},**args).status_code,201)
+            self.assertEqual(self.request(SupplierBatchProof,"post",data={"image":self.image()},**args).status_code,200)
+            self.assertEqual(self.request(SupplierBatchProof,"post",data={"image":self.image("red")},**args).status_code,409)
+            self.assertEqual(self.request(SupplierBatchProof,role="cashier",**args).status_code,403)
+            self.assertEqual(self.request(SupplierBatchProof,supplier_id=2,batch_id=r.data["id"]).status_code,404)
+            self.assertEqual(self.request(SupplierPaymentCentre,supplier_id=1).data["opening_due"],"799.50")
+            self.assertEqual(self.centre_post(self.centre_payload([], "1000","799.50")).status_code,400)
+        with tenant_context(self.tenants[1]):
+            self.assertEqual(self.request(SupplierBatchProof,**args).status_code,404)
+            self.assertEqual(self.request(SupplierPaymentCentre,supplier_id=1).data["history"],[])
+
+    def test_centre_lists_more_than_100_and_excludes_legacy(self):
+        from .payment_centre import SupplierPaymentCentre
+        with tenant_context(self.tenants[0]):
+            for _ in range(102):
+                self.order()
+            self.order(verified=False)
+            self.order(status="DRAFT")
+            self.order(supplier_id=2)
+            response=self.request(SupplierPaymentCentre,supplier_id=1)
+            self.assertEqual(len(response.data["orders"]),102)
+            self.assertEqual(response.data["unverified_count"],1)
+
+    def test_centre_stale_paper_rolls_back_po_and_nonstaff_admin_can_pay(self):
+        from .models import SupplierPaymentBatch
+        with tenant_context(self.tenants[0]):
+            User=get_user_model()
+            User.objects.create_user(username="pos-admin", password="local-test-only!", role="ADMIN", is_staff=False)
+            po=self.order()
+            self.paper("OPENING","0","1000","1000",self.today-timedelta(days=1))
+            stale=self.centre_payload([(po,"100")],"100","900")
+            self.assertEqual(self.centre_post(stale,role="pos-admin").status_code,409)
+            self.assertEqual(SupplierPayment.objects.count(),0)
+            self.assertEqual(SupplierPaymentBatch.objects.count(),0)
+            self.assertEqual(po.balance_due,D("10002.50"))
+            good=self.centre_payload([(po,"100")],"100","1000")
+            self.assertEqual(self.centre_post(good,role="pos-admin").status_code,201)
+            self.assertEqual(po.balance_due,D("9902.50"))
+            self.assertEqual(SupplierPaymentBatch.objects.count(),1)

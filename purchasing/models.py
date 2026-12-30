@@ -134,6 +134,8 @@ class SupplierPayment(models.Model):
     paid_on = models.DateField(default=timezone.localdate)
     reference = models.CharField(max_length=100)
     notes = models.TextField(blank=True)
+    batch = models.ForeignKey("SupplierPaymentBatch", on_delete=models.PROTECT,
+        null=True, blank=True, editable=False, related_name="po_payments")
     # Opening-balance entries acknowledge payments made before tracking existed.
     is_opening_record = models.BooleanField(default=False)
     recorded_by = models.ForeignKey(
@@ -314,6 +316,8 @@ class SupplierOpeningBalanceEntry(models.Model):
     actor = models.CharField(max_length=255)
     reference = models.UUIDField(unique=True, editable=False)
     payment_method = models.CharField(max_length=12, blank=True)
+    batch = models.ForeignKey("SupplierPaymentBatch", on_delete=models.PROTECT,
+        null=True, blank=True, editable=False, related_name="opening_payments")
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -344,4 +348,30 @@ class SupplierPaymentProof(models.Model):
                 models.Q(payment__isnull=False, opening_payment__isnull=True) |
                 models.Q(payment__isnull=True, opening_payment__isnull=False)
             ), name="supplier_proof_one_payment"),
+        ]
+
+
+class SupplierPaymentBatch(models.Model):
+    """One actual transfer; its allocations are the existing payable ledger rows."""
+    supplier = models.ForeignKey(Supplier, on_delete=models.PROTECT, related_name="payment_batches")
+    request_id = models.UUIDField(unique=True, editable=False)
+    payload_digest = models.CharField(max_length=64, editable=False)
+    total_amount = models.DecimalField(max_digits=18, decimal_places=2)
+    method = models.CharField(max_length=12, choices=SupplierPayment.METHOD_CHOICES)
+    paid_on = models.DateField()
+    external_reference = models.CharField(max_length=100, blank=True)
+    notes = models.TextField(blank=True)
+    recorded_by = models.CharField(max_length=255, editable=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    image_jpeg = models.BinaryField(null=True, editable=False)
+    image_digest = models.CharField(max_length=64, blank=True, editable=False)
+    proof_recorded_by = models.CharField(max_length=255, blank=True, editable=False)
+    proof_recorded_at = models.DateTimeField(null=True, editable=False)
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]
+        constraints = [
+            models.CheckConstraint(check=models.Q(total_amount__gt=0), name="supplier_batch_positive_total"),
+            models.UniqueConstraint(fields=["supplier", "method", "external_reference"],
+                condition=~models.Q(external_reference=""), name="supplier_batch_unique_transfer_ref"),
         ]
