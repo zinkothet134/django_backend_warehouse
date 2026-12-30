@@ -156,6 +156,7 @@ class DraftLine(serializers.Serializer):
 
 
 class DraftInput(serializers.Serializer):
+    delivery_fee=serializers.DecimalField(max_digits=10,decimal_places=2,min_value=Decimal("0.00"),default=Decimal("0.00"))
     items=DraftLine(many=True,allow_empty=False,max_length=500)
     customer_id=serializers.IntegerField(min_value=1,allow_null=True,default=None)
     customer_name=serializers.CharField(max_length=255,allow_blank=True,default='')
@@ -177,6 +178,8 @@ class DraftInput(serializers.Serializer):
 
 
 def snapshot(d,request):
+    if d["delivery_fee"] > 0 and not can_override_unit_price(request.user):
+        raise PermissionDenied("Only a business Admin can add a delivery fee.")
     variants=ProductVariant.objects.select_related('product').prefetch_related('attribute_values__attribute').in_bulk([i['variant'] for i in d['items']])
     lines=[]
     for i in d['items']:
@@ -187,7 +190,7 @@ def snapshot(d,request):
         override=i['price_overridden'] and can_override_unit_price(request.user)
         if override: price=i['price_at_sale']
         lines.append({'variant':v.pk,'quantity':i['quantity'],'price_at_sale':str(price),'price_overridden':override,'sku':v.sku,'name':v.product.name,'display_info':' - '.join(str(a.value) for a in v.attribute_values.all()) or 'Standard','retail_price':str(v.retail_price),'wholesale_price':str(v.wholesale_price)})
-    return {**d,'items':lines,'payment_due_date':str(d['payment_due_date']) if d['payment_due_date'] else None}
+    return {**d,'delivery_fee':str(d['delivery_fee']),'items':lines,'payment_due_date':str(d['payment_due_date']) if d['payment_due_date'] else None}
 
 
 def draft_record(obj,request):

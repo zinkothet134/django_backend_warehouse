@@ -48,7 +48,13 @@ class RequestInput(serializers.Serializer):
     customer_name = serializers.CharField(max_length=255)
     customer_phone = serializers.RegexField(r"^\+?[0-9][0-9 ()-]{4,18}$", max_length=20)
     customer_address = serializers.CharField(max_length=1000)
+    delivery_fee_requested = serializers.BooleanField(required=False)
     lines = LineInput(many=True, min_length=1, max_length=30)
+
+    def validate(self, data):
+        if "delivery_fee" in self.initial_data:
+            raise ValidationError({"delivery_fee": "Only shop administrators can set delivery fees."})
+        return data
 
     def validate_lines(self, lines):
         if len({row["variant"] for row in lines}) != len(lines):
@@ -69,7 +75,13 @@ class OrderThrottle(SimpleRateThrottle):
 
 
 def receipt(order):
-    return {"reference": str(order.reference), "number": order.pk, "status": order.status}
+    result = {"reference": str(order.reference), "number": order.pk, "status": order.status}
+    # Legacy clients retain their exact receipt shape if no fee is charged.
+    if order.delivery_fee_requested is not None or order.delivery_fee:
+        result.update(merchandise_total=str(order.total),
+                      delivery_fee=str(order.delivery_fee) if order.delivery_fee is not None else None,
+                      checkout_total=str(order.total + order.delivery_fee) if order.delivery_fee is not None else None)
+    return result
 
 
 def review_lines(config, records, mode, lock=False, existing_order=False):
@@ -134,13 +146,15 @@ class SubmitOrder(ShopView):
         lines, total = review_lines(config, data["lines"], mode, lock=True)
         order = OnlineOrder.objects.create(reference=data["reference"], fingerprint=fp,
             price_type=mode, customer_name=data["customer_name"], customer_phone=data["customer_phone"],
-            customer_address=data["customer_address"], wholesale_access=access, lines=lines, total=total)
+            customer_address=data["customer_address"], wholesale_access=access, lines=lines, total=total,
+            delivery_fee_requested=data.get("delivery_fee_requested"))
         return Response(receipt(order), status=201)
 
 
 class OrderStatus(APIView):
-    # A high-entropy UUID is the receipt secret. Never return names, prices, IDs of
-    # customers, or line items. POST avoids putting the secret in URL/logs.
+    # A high-entropy UUID is the receipt secret. Return only status and, for
+    # fee-aware requests, aggregate amounts. Never expose names, individual
+    # prices, customer IDs or line items. POST keeps the secret out of URLs.
     authentication_classes = []
     permission_classes = [AllowAny]
     throttle_classes = [OrderThrottle]
@@ -163,6 +177,8 @@ def staff_row(order):
             "customer_name": order.customer_name, "customer_phone": order.customer_phone,
             "customer_address": order.customer_address, "lines": order.lines, "total": str(order.total),
             "sale_id": order.sale_id, "reviewed_by": order.reviewed_by,
+            "delivery_fee_requested": order.delivery_fee_requested,
+            "delivery_fee": str(order.delivery_fee) if order.delivery_fee is not None else None,
             "wholesale_customer": order.wholesale_access.customer.name if order.wholesale_access else None}
 
 
@@ -193,6 +209,10 @@ class StaffOrders(APIView):
         return pager.get_paginated_response([staff_row(row) for row in page])
 
 
+class ReviewDeliveryInput(serializers.Serializer):
+    delivery_fee = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal("0.00"), default=Decimal("0.00"))
+
+
 class ReviewOrder(StaffOrders):
     http_method_names = ["post", "options"]
     @transaction.atomic
@@ -207,6 +227,9 @@ class ReviewOrder(StaffOrders):
         if order.status != "PENDING":
             raise ReviewRequired("This request has already been reviewed.")
         if action == "approve":
+            fee_form = ReviewDeliveryInput(data=request.data)
+            fee_form.is_valid(raise_exception=True)
+            fee = fee_form.validated_data["delivery_fee"]
             config = get_object_or_404(ShopConfiguration.objects.select_for_update(), pk=1, enabled=True)
             access = None
             if order.price_type == "wholesale":
@@ -221,7 +244,7 @@ class ReviewOrder(StaffOrders):
             checkout = {"items": [{"variant": r["variant"], "quantity": r["quantity"],
                                     "price_at_sale": r["unit_price"]} for r in lines],
                         "order_type": order.price_type.upper(), "payment_method": "CASH",
-                        "amount_paid": "0.00", "payment_notes": f"Online order #{order.pk}; payment pending."}
+                        "amount_paid": "0.00", "delivery_fee": str(fee), "payment_notes": f"Online order #{order.pk}; payment pending."}
             if access:
                 checkout["customer"] = access.customer_id
             else:
@@ -231,8 +254,9 @@ class ReviewOrder(StaffOrders):
             serializer.is_valid(raise_exception=True)
             sale = serializer.save(cashier=str(request.user))
             order.sale = sale
+            order.delivery_fee = fee
         order.status = target
         order.reviewed_at = timezone.now()
         order.reviewed_by = str(request.user)
-        order.save(update_fields=["sale", "status", "reviewed_at", "reviewed_by"])
+        order.save(update_fields=["sale", "status", "reviewed_at", "reviewed_by", "delivery_fee"])
         return Response(staff_row(order))

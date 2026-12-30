@@ -53,6 +53,8 @@ class OnlineOrder(models.Model):
         on_delete=models.SET_NULL, related_name="+")
     lines = models.JSONField()
     total = models.DecimalField(max_digits=10, decimal_places=2)
+    delivery_fee_requested = models.BooleanField(null=True, default=None, blank=True)
+    delivery_fee = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     status = models.CharField(max_length=12, default="PENDING", db_index=True)
     sale = models.OneToOneField("sales.Order", null=True, blank=True,
         on_delete=models.PROTECT, related_name="online_request")

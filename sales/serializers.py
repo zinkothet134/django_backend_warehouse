@@ -81,6 +81,7 @@ class OrderSerializer(serializers.ModelSerializer):
         max_digits=10, decimal_places=2,
         min_value=Decimal("0.00"), required=False,
     )
+    delivery_fee = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal("0.00"), required=False)
     adjusted_total = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
     net_paid = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
     balance_due = serializers.DecimalField(
@@ -91,7 +92,7 @@ class OrderSerializer(serializers.ModelSerializer):
         model = Order
         fields = [
             "id", "cashier", "cashier_name", "customer", "customer_name",
-            "status", "total_amount", "payment_method", "created_at",
+            "status", "total_amount", "delivery_fee", "payment_method", "created_at",
             "items", "order_type", "customer_email", "customer_phone",
             "customer_address", "amount_paid", "balance_due", "return_allowance", "refund_paid", "adjusted_total", "net_paid",
             "payment_status", "payment_due_date", "payment_notes", "payments",
@@ -122,6 +123,7 @@ class OrderSerializer(serializers.ModelSerializer):
     @transaction.atomic
     def create(self, validated_data):
         items_data = validated_data.pop("items")
+        delivery_fee = validated_data.pop("delivery_fee", Decimal("0.00"))
         initial_paid = validated_data.pop("amount_paid", None)
         apply_excess = validated_data.pop("apply_excess_to_debt", False)
         debt_reference = validated_data.pop("debt_checkout_reference", None)
@@ -133,6 +135,8 @@ class OrderSerializer(serializers.ModelSerializer):
         c_name = (validated_data.pop("customer_name", "") or "").strip()
         customer = validated_data.pop("customer", None)
         request = self.context.get("request")
+        if delivery_fee > 0 and (not request or not can_override_unit_price(request.user)):
+            raise PermissionDenied("Only a business Admin can add a delivery fee.")
         old_orders = []
         if apply_excess:
             customer, old_orders = lock_debt_account(customer, request, debt_reference)
@@ -177,6 +181,10 @@ class OrderSerializer(serializers.ModelSerializer):
         # Keep the existing model's monetary precision.
         if total <= 0 or total > Decimal("99999999.99"):
             raise serializers.ValidationError({"items": "Order total is outside supported limits."})
+
+        total += delivery_fee
+        if total > Decimal("99999999.99"):
+            raise serializers.ValidationError({"delivery_fee": "Total including delivery exceeds supported limits."})
 
         received = total if initial_paid is None else initial_paid
         debt_plan = []
@@ -239,6 +247,7 @@ class OrderSerializer(serializers.ModelSerializer):
             customer=customer,
             customer_name=c_name or None,
             total_amount=total,
+            delivery_fee=delivery_fee,
             amount_paid=paid,
             payment_status=("PAID" if due == 0 else "UNPAID" if paid == 0 else "PARTIAL"),
             payment_due_date=payment_due_date if due > 0 else None,

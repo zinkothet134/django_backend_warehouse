@@ -95,7 +95,8 @@ def extended_financials(dates):
     settlements = within(CustomerReturnSettlement.objects.all(), 'created_at', dates)
     claims = within(SupplierClaimSettlement.objects.all(), 'created_at', dates)
     returned = within(CustomerReturn.objects.filter(disposition='RESTOCK'), 'created_at', dates)
-    gross = total(sales,'total_amount')
+    delivery_fees = total(sales,'delivery_fee')
+    gross = total(sales,'total_amount') - delivery_fees
     extra = total(exchanges,'additional_paid')
     cheaper = total(exchanges,'debt_reduction') + total(exchanges,'refund_amount')
     allowances = total(settlements,'allowance')
@@ -122,7 +123,7 @@ def extended_financials(dates):
     purchases = extended(received_po_items,'unit_cost')
     supplier_allowance = total(claims,'allowance')
     # Only gross margin before supplier recoveries, warehouse losses and overhead.
-    result = dict(gross_sales=gross, upgrade_payments=extra, cheaper_exchange_allowances=cheaper,
+    result = dict(gross_sales=gross, delivery_fees=delivery_fees, upgrade_payments=extra, cheaper_exchange_allowances=cheaper,
         exceptional_return_allowances=allowances, net_sales=net_sales, original_sales_cost=sold_cost,
         resalable_return_cost=restock_cost, replacement_cost=replacement_cost, estimated_customer_stock_cost=net_cost,
         estimated_margin_before_supplier_recovery=net_sales-net_cost, customer_payment_receipts=customer_receipts, opening_balance_receipts=opening_receipts,

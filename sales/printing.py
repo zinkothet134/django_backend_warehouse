@@ -46,7 +46,7 @@ def snapshot(order, *, include_customer_balance=True):
         "account_balance": customer_balance(order) if include_customer_balance else None,
         "customer_name": order.customer_name or "Walk-in Customer", "cashier": order.cashier or "",
         "status": order.status, "payment_method": order.payment_method,
-        "total_amount": str(order.total_amount), "payment_status": order.payment_status,
+        "total_amount": str(order.total_amount), "delivery_fee": str(order.delivery_fee), "payment_status": order.payment_status,
         "return_allowance": str(order.return_allowance), "refund_paid": str(order.refund_paid),
         "adjusted_total": str(order.adjusted_total), "net_paid": str(order.net_paid),
         "amount_paid": None if order.payment_status == "UNVERIFIED" else str(order.amount_paid),
@@ -95,7 +95,7 @@ class ReceiptBalance(APIView):
             raise PermissionDenied("Active sales staff required.")
         order = get_object_or_404(Order, pk=order_id, status="COMPLETED")
         data = snapshot(order)
-        fields = ("id", "debt_payment", "payment_status", "amount_paid", "balance_due", "return_allowance",
+        fields = ("id", "delivery_fee", "debt_payment", "payment_status", "amount_paid", "balance_due", "return_allowance",
                   "refund_paid", "adjusted_total", "net_paid", "payment_due_date", "account_balance", "customer_phone", "customer_address")
         response = Response({key: data[key] for key in fields})
         response["Cache-Control"] = "no-store"

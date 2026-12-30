@@ -547,3 +547,104 @@ class StorefrontTests(TransactionTestCase):
             self.assertEqual(str(existing.retail_price), original["retail_price"])
             self.assertEqual(set(existing.attribute_values.values_list("pk", flat=True)), set(original["attribute_values"]))
             self.assertEqual(Stock.objects.get(variant=existing).quantity_on_hand, 4)
+
+    def test_optional_delivery_fee_admin_approval_and_retry(self):
+        from decimal import Decimal
+        from .models import OnlineOrder
+        admin = self.online_setup()
+        data = self.online_payload(delivery_fee_requested=True)
+        submitted = self.online_submit(data)
+        self.assertEqual(submitted.status_code, 201, submitted.content)
+        self.assertIsNone(submitted.data["delivery_fee"])
+        self.assertIsNone(submitted.data["checkout_total"])
+        self.assertEqual(self.online_submit(data).data, submitted.data)
+        with tenant_context(self.a):
+            self.assertEqual(Order.objects.count(), 0)
+            self.assertEqual(Stock.objects.get(variant=self.sku).quantity_on_hand, 4)
+        self.web.force_authenticate(user=admin)
+        url = f"/api/shop/staff/orders/{submitted.data['number']}/review/"
+        for bad in ["-1", "abc", "1.001", "99999999.99"]:
+            response = self.web.post(url, {"action":"approve","delivery_fee":bad}, format="json", HTTP_HOST="shop-a.test")
+            self.assertEqual(response.status_code, 400, response.content)
+        result = self.web.post(url, {"action":"approve","delivery_fee":"2500.25"}, format="json", HTTP_HOST="shop-a.test")
+        self.assertEqual(result.status_code, 200, result.content)
+        retry = self.web.post(url, {"action":"approve","delivery_fee":"9000"}, format="json", HTTP_HOST="shop-a.test")
+        self.assertEqual(retry.data["sale_id"], result.data["sale_id"])
+        self.assertEqual(retry.data["delivery_fee"], "2500.25")
+        with tenant_context(self.a):
+            sale = Order.objects.get()
+            self.assertEqual(sale.delivery_fee, Decimal("2500.25"))
+            self.assertEqual(sale.total_amount, Decimal("22500.25"))
+            self.assertEqual(sale.balance_due, Decimal("22500.25"))
+            self.assertEqual(sale.items.get().quantity, 2)
+            self.assertEqual(sale.items.get().price_at_sale, Decimal("10000"))
+            self.assertEqual(OnlineOrder.objects.get().total, Decimal("20000"))
+            self.assertEqual(Stock.objects.get(variant=self.sku).quantity_on_hand, 2)
+        self.web.force_authenticate(user=None)
+        status = self.web.post("/api/shop/order-status/", {"reference":data["reference"]}, format="json", HTTP_HOST="shop-a.test")
+        self.assertEqual(status.data["checkout_total"], "22500.25")
+        self.assertEqual(status.data["delivery_fee"], "2500.25")
+
+    def test_public_cannot_choose_delivery_amount(self):
+        self.online_setup()
+        response = self.online_submit(self.online_payload(delivery_fee="0.00", delivery_fee_requested=True))
+        self.assertEqual(response.status_code, 400)
+        with tenant_context(self.a):
+            from .models import OnlineOrder
+            self.assertEqual(OnlineOrder.objects.count(), 0)
+
+    def test_optional_delivery_fee_waived_and_wholesale(self):
+        admin = self.online_setup()
+        token = self.login().data["token"]
+        data = self.online_payload(price_type="wholesale", delivery_fee_requested=False)
+        data["lines"][0].update(unit_price="8000.00", quantity=4, pack_size=4)
+        submitted = self.online_submit(data, token)
+        self.assertEqual(submitted.status_code, 201, submitted.content)
+        self.web.force_authenticate(user=admin)
+        result = self.online_review(submitted.data["number"])
+        self.assertEqual(result.status_code, 200, result.content)
+        self.assertEqual(result.data["delivery_fee"], "0.00")
+        self.assertEqual(result.data["checkout_total"], "32000.00")
+        with tenant_context(self.a):
+            self.assertEqual(Order.objects.get().total_amount, 32000)
+
+    def test_pos_delivery_fee_permissions_and_payment(self):
+        from decimal import Decimal
+        from types import SimpleNamespace
+        from rest_framework.exceptions import PermissionDenied
+        from sales.serializers import OrderSerializer
+        from sales.models import OrderPayment
+        admin = self.online_setup()
+        with tenant_context(self.a):
+            cashier = get_user_model().objects.create_user(username="fee-cashier", role="CASHIER")
+            data = {"items":[{"variant":self.sku.pk,"quantity":2}], "order_type":"RETAIL",
+                    "delivery_fee":"2500.25", "amount_paid":"21000.00",
+                    "customer_name":"Fee buyer","customer_phone":"09123456789"}
+            serializer = OrderSerializer(data=data, context={"request":SimpleNamespace(user=cashier)})
+            self.assertTrue(serializer.is_valid(), serializer.errors)
+            with self.assertRaises(PermissionDenied):
+                serializer.save(cashier="cashier")
+            self.assertEqual(Order.objects.count(), 0)
+            serializer = OrderSerializer(data=data, context={"request":SimpleNamespace(user=admin)})
+            self.assertTrue(serializer.is_valid(), serializer.errors)
+            sale = serializer.save(cashier="admin")
+            self.assertEqual(sale.total_amount, Decimal("22500.25"))
+            self.assertEqual(sale.balance_due, Decimal("1500.25"))
+            self.assertEqual(OrderPayment.objects.get(order=sale).amount, Decimal("21000.00"))
+
+    def test_delivery_fee_held_cart_snapshot(self):
+        from types import SimpleNamespace
+        from rest_framework.exceptions import PermissionDenied
+        from sales.order_actions import DraftInput, snapshot
+        admin = self.online_setup()
+        with tenant_context(self.a):
+            form = DraftInput(data={"items":[{"variant":self.sku.pk,"quantity":2,"price_at_sale":"10000.00"}],
+                                    "order_type":"RETAIL","delivery_fee":"1500.50"})
+            self.assertTrue(form.is_valid(), form.errors)
+            held = snapshot(form.validated_data, SimpleNamespace(user=admin))
+            self.assertEqual(held["delivery_fee"], "1500.50")
+            cashier = get_user_model().objects.create_user(username="draft-cashier", role="CASHIER")
+            with self.assertRaises(PermissionDenied):
+                snapshot(form.validated_data, SimpleNamespace(user=cashier))
+            self.assertEqual(Order.objects.count(), 0)
+            self.assertEqual(Stock.objects.get(variant=self.sku).quantity_on_hand, 4)

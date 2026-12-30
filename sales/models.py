@@ -38,6 +38,7 @@ class Order(models.Model):
     total_amount = models.DecimalField(
         max_digits=10, decimal_places=2, default=Decimal("0.00"),
     )
+    delivery_fee = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
     cashier = models.CharField(max_length=255, blank=True, null=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -61,6 +62,7 @@ class Order(models.Model):
             models.Index(fields=["status"]),
         ]
         constraints = [
+            models.CheckConstraint(check=models.Q(delivery_fee__gte=0, delivery_fee__lte=models.F("total_amount")), name="sales_order_delivery_fee_valid"),
             models.CheckConstraint(
                 check=models.Q(amount_paid__gte=0) & models.Q(amount_paid__lte=models.F("total_amount")),
                 name="sales_order_paid_within_total",

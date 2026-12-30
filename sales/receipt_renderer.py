@@ -36,6 +36,11 @@ def receipt_html(p, *, width=WIDTH):
     date = datetime.fromisoformat(p['created_at']).astimezone(ZoneInfo('Asia/Yangon')).strftime('%d/%m/%Y %H:%M')
     def table_amount(v):
         return amount(v).removesuffix(" ကျပ်" if mm else " MMK")
+    fee = Decimal(str(p.get("delivery_fee") or "0"))
+    delivery = ""
+    if fee > 0:
+        delivery = (f'<div>{label("Merchandise subtotal", "ပစ္စည်းတန်ဖိုး")}: {amount(Decimal(str(p["total_amount"])) - fee)}</div>'
+                    f'<div>{label("Delivery fee", "ပို့ဆောင်ခ")}: {amount(fee)}</div>')
     rows = ''.join(f'<tr><td>{idx}</td><td>{value(i["name"])}</td><td>{esc(i["quantity"])}</td><td>{table_amount(i["price"])}</td><td>{table_amount(i["total"])}</td></tr>' for idx, i in enumerate(p['items'], start=1))
     payment = f'<div>{label("Payment status", "ငွေပေးချေမှုအခြေအနေ")}: {value(p["payment_status"])}</div>'
     if p['payment_status'] != 'UNVERIFIED':
@@ -98,7 +103,7 @@ table.receipt-items-v2 {{width:100%; table-layout:fixed; border-collapse:collaps
 .receipt-items-v2 th {{font-size:{19 if width == 576 else 14}px; font-weight:700; border-bottom:1px solid #777}}
 .receipt-items-v2 tbody tr:not(:last-child) td {{border-bottom:1px dotted #bbb}}
 </style>
-    <body><header><h2>{name}</h2><p>{desc}</p><p>{address}</p><p>{contact}</p></header><hr><div>{label("Order no.", "ဘောင်ချာအမှတ်")}: REC-{int(p['id']):06d}</div><div>{label("Date", "ရက်စွဲ")}: {date}</div><div>{label("Customer", "ဝယ်ယူသူ")}: {value(p['customer_name'])}</div><div>{label("Phone", "ဖုန်းနံပါတ်")}: {customer_phone}</div><div>{label("Address", "လိပ်စာ")}: {customer_address}</div><div>{label("Payment", "ငွေပေးချေမှု")}: {value(p['payment_method'])}</div><hr><div class="receipt-currency-v2">{label("Amounts in MMK", "ငွေပမာဏ (ကျပ်)")}</div><table class="receipt-items-v2"><thead><tr><th>{label("No.", "စဉ်")}</th><th>{label("Item", "ပစ္စည်း")}</th><th>{label("Qty", "ခုရေ")}</th><th>{label("Rate", "နှုန်း")}</th><th>{label("Total", "စုစုပေါင်း")}</th></tr></thead><tbody>{rows}</tbody></table><hr><div class="total">{label("TOTAL", "စုစုပေါင်းငွေ")}: {amount(p['total_amount'])}</div>{payment}<hr><footer>{esc(p["business"].get("footer_my" if mm else "footer", "")) if "business" in p else label("Thank you for shopping with us!", "ဝယ်ယူအားပေးမှုကို ကျေးဇူးတင်ပါသည်။")}</footer></body></html>'''
+    <body><header><h2>{name}</h2><p>{desc}</p><p>{address}</p><p>{contact}</p></header><hr><div>{label("Order no.", "ဘောင်ချာအမှတ်")}: REC-{int(p['id']):06d}</div><div>{label("Date", "ရက်စွဲ")}: {date}</div><div>{label("Customer", "ဝယ်ယူသူ")}: {value(p['customer_name'])}</div><div>{label("Phone", "ဖုန်းနံပါတ်")}: {customer_phone}</div><div>{label("Address", "လိပ်စာ")}: {customer_address}</div><div>{label("Payment", "ငွေပေးချေမှု")}: {value(p['payment_method'])}</div><hr><div class="receipt-currency-v2">{label("Amounts in MMK", "ငွေပမာဏ (ကျပ်)")}</div><table class="receipt-items-v2"><thead><tr><th>{label("No.", "စဉ်")}</th><th>{label("Item", "ပစ္စည်း")}</th><th>{label("Qty", "ရံရေ")}</th><th>{label("Rate", "နှုန်း")}</th><th>{label("Total", "စုစုပေါင်း")}</th></tr></thead><tbody>{rows}</tbody></table><hr>{delivery}<div class="total">{label("TOTAL", "စုစုပေါင်းငွေ")}: {amount(p['total_amount'])}</div>{payment}<hr><footer>{esc(p["business"].get("footer_my" if mm else "footer", "")) if "business" in p else label("Thank you for shopping with us!", "ဝယ်ယူအားပေးမှုကို ကျေးဇူးတင်ပါသည်။")}</footer></body></html>'''
 
 def render_receipt(payload, *, preview_path=None, width=WIDTH):
     if type(width) is not int or width not in (384, 576):

@@ -35,7 +35,7 @@ class OrderAdmin(admin.ModelAdmin):
     search_fields = ("customer_name", "cashier")
     readonly_fields = (
         "customer", "customer_name", "order_type", "payment_method", "status",
-        "total_amount", "amount_paid", "return_allowance", "refund_paid", "payment_status", "payment_due_date",
+        "total_amount", "delivery_fee", "amount_paid", "return_allowance", "refund_paid", "payment_status", "payment_due_date",
         "payment_notes", "cashier", "created_at",
     )
     inlines = (OrderItemInline, OrderPaymentInline)
