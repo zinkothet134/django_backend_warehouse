@@ -117,6 +117,8 @@ class SupplierPayment(models.Model):
     METHOD_CHOICES = [
         ("CASH", "Cash"),
         ("BANK", "Bank transfer"),
+        ("KPAY", "KPay"),
+        ("AYA_PAY", "AYA Pay"),
         ("CARD", "Card"),
         ("OTHER", "Other"),
     ]
@@ -323,3 +325,23 @@ class SupplierOpeningBalanceEntry(models.Model):
 
     def __str__(self):
         return f"{self.supplier} - {self.kind} #{self.pk}"
+
+
+class SupplierPaymentProof(models.Model):
+    """Private tenant-local evidence; never a financial transaction."""
+    payment = models.OneToOneField(SupplierPayment, on_delete=models.PROTECT,
+        null=True, blank=True, related_name="transfer_proof")
+    opening_payment = models.OneToOneField(SupplierOpeningBalanceEntry, on_delete=models.PROTECT,
+        null=True, blank=True, related_name="transfer_proof")
+    image_jpeg = models.BinaryField(editable=False)
+    digest = models.CharField(max_length=64, editable=False)
+    recorded_by = models.CharField(max_length=255, editable=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(check=(
+                models.Q(payment__isnull=False, opening_payment__isnull=True) |
+                models.Q(payment__isnull=True, opening_payment__isnull=False)
+            ), name="supplier_proof_one_payment"),
+        ]

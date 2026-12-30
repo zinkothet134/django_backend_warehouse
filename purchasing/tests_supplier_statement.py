@@ -1,0 +1,225 @@
+"""Run only against the disposable local development PostgreSQL test database."""
+from datetime import timedelta
+from decimal import Decimal as D
+from io import BytesIO
+from uuid import uuid4
+
+from django.contrib.auth import get_user_model
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import connection
+from django.test import TransactionTestCase, override_settings
+from django.utils import timezone
+from django_tenants.utils import tenant_context
+from PIL import Image
+from rest_framework.test import APIRequestFactory, force_authenticate
+
+from customers.models import Client, Domain
+from products.models import Brand, Category, Product, ProductVariant
+from .models import Supplier, PurchaseOrder, PurchaseOrderItem, SupplierPayment, SupplierOpeningBalanceEntry, SupplierPaymentProof
+from .serializers import SupplierPaymentSerializer
+from .statement import SupplierStatement, SupplierProof, SupplierStatementChoices, SupplierSelectedStatement, build_statement, TZ
+
+
+@override_settings(ALLOWED_HOSTS=["statement-a.test", "statement-b.test"])
+class SupplierStatementTests(TransactionTestCase):
+    def setUp(self):
+        cfg = connection.settings_dict
+        if cfg.get("HOST") not in ("127.0.0.1", "localhost", "::1", "") or cfg.get("NAME") != "test_footwear_pos_dev":
+            self.fail("Safety stop: use disposable local test_footwear_pos_dev only.")
+        connection.set_schema_to_public()
+        self.tenants = []
+        for suffix in ("a", "b"):
+            t = Client.objects.create(schema_name=f"statement_{suffix}_test", name=f"Shop {suffix}")
+            self.tenants.append(t)
+            Domain.objects.create(tenant=t, domain=f"statement-{suffix}.test", is_primary=True)
+            with tenant_context(t):
+                User = get_user_model()
+                User.objects.create_superuser(username="admin", password="local-test-only!", email="admin@example.test", role="ADMIN")
+                User.objects.create_user(username="cashier", password="local-test-only!", role="CASHIER", is_staff=True)
+                Supplier.objects.create(pk=1, name=f"Supplier {suffix}", email="supplier@example.test")
+                Supplier.objects.create(pk=2, name="Other", email="other@example.test")
+        self.today = timezone.localdate(timezone=TZ)
+        self.factory = APIRequestFactory()
+
+    def tearDown(self):
+        connection.set_schema_to_public()
+        for tenant in getattr(self, "tenants", []):
+            tenant.delete(force_drop=True)
+        super().tearDown()
+
+    def order(self, status="RECEIVED", verified=True, supplier_id=1):
+        brand, _ = Brand.objects.get_or_create(name="Test")
+        category, _ = Category.objects.get_or_create(name="Test")
+        product, _ = Product.objects.get_or_create(name="Test shoe", brand=brand, category=category)
+        variant, _ = ProductVariant.objects.get_or_create(product=product, sku="STAT-SKU", defaults={"wholesale_price":100,"retail_price":120})
+        po = PurchaseOrder.objects.create(supplier_id=supplier_id, status=status, payment_tracking_verified=verified)
+        PurchaseOrderItem.objects.create(purchase_order=po, product_variant=variant, quantity=10, unit_cost=D("1000.25"))
+        return po
+
+    def payment(self, po, amount="2000.50"):
+        return SupplierPayment.objects.create(purchase_order=po, amount=D(amount), paid_on=self.today, method="KPAY", reference=str(uuid4()))
+
+    def paper(self, kind, before, delta, after, day, method=""):
+        return SupplierOpeningBalanceEntry.objects.create(supplier_id=1, kind=kind, before=D(before), delta=D(delta), after=D(after), as_of=day,
+            notes="Paper book", actor="Admin", reference=uuid4(), payment_method=method)
+
+    def request(self, view, method="get", role="admin", data=None, **kwargs):
+        req = getattr(self.factory,method)("/", data=data or {}, **({"format":"json" if view is SupplierSelectedStatement else "multipart"} if method=="post" else {}))
+        force_authenticate(req,user=get_user_model().objects.get(username=role))
+        return view.as_view()(req,**kwargs)
+
+    def image(self, color="white"):
+        buf = BytesIO()
+        Image.new("RGB",(40,60),color).save(buf,"PNG")
+        return SimpleUploadedFile("transfer.png",buf.getvalue(),content_type="image/png")
+
+    def test_reconciles_opening_purchases_payments_and_unverified(self):
+        with tenant_context(self.tenants[0]):
+            yesterday = self.today-timedelta(days=1)
+            self.paper("OPENING","0","50000","50000",yesterday)
+            self.paper("PAYMENT","50000","-5000","45000",self.today,"BANK")
+            po = self.order()
+            self.payment(po)
+            unknown = self.order(verified=False)
+            self.order(status="DRAFT")
+            result = build_statement(1,self.today,self.today)
+            s = result["summary"]
+            self.assertEqual(s["opening"],"50000.00")
+            self.assertEqual(s["payments"],"7000.50")
+            self.assertEqual(s["current_due"],"53002.00")
+            self.assertEqual(s["closing"],"53002.00")
+            self.assertEqual(s["purchases"],"10002.50")
+            self.assertEqual(result["orders"][0]["items"][0]["name"],"Test shoe")
+            self.assertEqual(result["unverified"][0]["id"],unknown.pk)
+            self.assertFalse(result["balance_mismatch"])
+            self.assertEqual(SupplierPayment.objects.count(),1)
+
+    def test_proof_upload_download_retry_and_scope(self):
+        with tenant_context(self.tenants[0]):
+            po=self.order()
+            payment=self.payment(po)
+            args={"supplier_id":1,"kind":"po","payment_id":payment.pk}
+            self.assertEqual(self.request(SupplierProof,"post",data={"image":self.image()},**args).status_code,201)
+            self.assertEqual(self.request(SupplierProof,"post",data={"image":self.image()},**args).status_code,200)
+            self.assertEqual(self.request(SupplierProof,"post",data={"image":self.image("red")},**args).status_code,409)
+            response=self.request(SupplierProof,**args)
+            self.assertEqual(response.status_code,200)
+            self.assertEqual(response["Content-Type"],"image/jpeg")
+            self.assertIn("no-store",response["Cache-Control"])
+            self.assertEqual(self.request(SupplierProof,role="cashier",**args).status_code,403)
+            self.assertEqual(self.request(SupplierProof,**{**args,"supplier_id":2}).status_code,404)
+            self.assertEqual(SupplierPaymentProof.objects.count(),1)
+            self.assertEqual(SupplierPayment.objects.get(pk=payment.pk).amount,D("2000.50"))
+            self.assertTrue(next(e for e in build_statement(1,self.today,self.today)["events"] if e["kind"]=="PO_PAYMENT")["proof_available"])
+        with tenant_context(self.tenants[1]):
+            self.assertEqual(self.request(SupplierProof,**args).status_code,404)
+            self.assertEqual(SupplierPaymentProof.objects.count(),0)
+
+    def test_paper_payment_proof_and_invalid_upload(self):
+        with tenant_context(self.tenants[0]):
+            opening=self.paper("OPENING","0","100","100",self.today)
+            paid=self.paper("PAYMENT","100","-10","90",self.today,"KPAY")
+            args={"supplier_id":1,"kind":"opening","payment_id":paid.pk}
+            self.assertEqual(self.request(SupplierProof,"post",data={"image":SimpleUploadedFile("bad.png",b"not an image")},**args).status_code,400)
+            self.assertEqual(self.request(SupplierProof,"post",data={"image":self.image()},**{**args,"payment_id":opening.pk}).status_code,404)
+            self.assertEqual(self.request(SupplierProof,"post",data={"image":self.image()},**args).status_code,201)
+            self.assertEqual(self.request(SupplierProof,**args).status_code,200)
+            self.assertEqual(build_statement(1,self.today,self.today)["summary"]["current_due"],"90.00")
+
+    def test_statement_permissions_dates_and_tenant(self):
+        with tenant_context(self.tenants[0]):
+            self.order()
+            self.assertEqual(self.request(SupplierStatement,role="cashier",supplier_id=1).status_code,403)
+            self.assertEqual(self.request(SupplierStatement,supplier_id=1,data={"start":"2020-01-01","end":"2020-01-01"}).status_code,200)
+            self.assertEqual(self.request(SupplierStatement,supplier_id=1,data={"start":"2021-01-01","end":"2020-01-01"}).status_code,400)
+        with tenant_context(self.tenants[1]):
+            r=self.request(SupplierStatement,supplier_id=1)
+            self.assertEqual(r.status_code,200)
+            self.assertEqual(r.data["supplier"]["name"],"Supplier b")
+            self.assertEqual(r.data["summary"]["current_due"],"0.00")
+
+    def test_payment_serializer_accepts_kpay_and_aya_pay(self):
+        with tenant_context(self.tenants[0]):
+            for method in ("KPAY","AYA_PAY"):
+                serializer=SupplierPaymentSerializer(data={"amount":"10.50","method":method,"paid_on":self.today.isoformat(),"reference":str(uuid4())})
+                self.assertTrue(serializer.is_valid(),serializer.errors)
+
+    def test_selected_only_includes_lifetime_payments_and_never_other_pos(self):
+        with tenant_context(self.tenants[0]):
+            older = self.order()
+            older_date = self.today-timedelta(days=40)
+            PurchaseOrder.objects.filter(pk=older.pk).update(order_date=timezone.now()-timedelta(days=40))
+            payment = self.payment(older, "10002.50")
+            SupplierPayment.objects.filter(pk=payment.pk).update(paid_on=older_date)
+            chosen = self.order()
+            installment = self.payment(chosen, "2000.50")
+            ignored = self.order()
+            self.payment(ignored, "5000")
+            self.order(verified=False)
+            self.paper("OPENING","0","40000","40000",older_date)
+            self.paper("PAYMENT","40000","-1000","39000",self.today,"BANK")
+            r = self.request(SupplierSelectedStatement,"post",data={"po_ids":[older.pk,chosen.pk]},supplier_id=1)
+            self.assertEqual(r.status_code,200,r.data)
+            data = r.data
+            self.assertEqual(data["scope"],"selected")
+            self.assertEqual(data["selected_po_ids"],sorted([older.pk,chosen.pk]))
+            self.assertFalse(data["includes_paper_balance"])
+            self.assertEqual(data["start"],older_date.isoformat())
+            self.assertEqual({p["id"] for p in data["orders"]},{older.pk,chosen.pk})
+            self.assertEqual({e["po_id"] for e in data["events"]},{older.pk,chosen.pk})
+            self.assertEqual(data["summary"]["purchases"],"20005.00")
+            self.assertEqual(data["summary"]["payments"],"12003.00")
+            self.assertEqual(data["summary"]["current_due"],"8002.00")
+            self.assertEqual(data["summary"]["current_opening_due"],"0.00")
+            self.assertFalse(data["balance_mismatch"])
+            self.assertEqual(PurchaseOrder.objects.count(),4)
+            self.assertEqual(SupplierPayment.objects.count(),3)
+            self.assertEqual(SupplierPayment.objects.get(pk=installment.pk).amount,D("2000.50"))
+            whole = build_statement(1,self.today,self.today)
+            self.assertEqual(whole["summary"]["current_due"],"52004.50")
+
+    def test_selection_optional_paper_opening_ledger(self):
+        with tenant_context(self.tenants[0]):
+            po=self.order()
+            self.payment(po)
+            self.paper("OPENING","0","50000","50000",self.today-timedelta(days=2))
+            self.paper("PAYMENT","50000","-5000","45000",self.today,"BANK")
+            plain=build_statement(1,selected_ids=[po.pk])
+            with_paper=build_statement(1,selected_ids=[po.pk],include_opening=True)
+            self.assertEqual(plain["summary"]["current_due"],"8002.00")
+            self.assertEqual(with_paper["summary"]["current_due"],"53002.00")
+            self.assertEqual(with_paper["summary"]["paper_payments"],"5000.00")
+            self.assertEqual(with_paper["summary"]["paper_adjustments"],"50000.00")
+            self.assertTrue(with_paper["includes_paper_balance"])
+            self.assertEqual(with_paper["summary"]["opening"],"0.00")
+            self.assertEqual({p["id"] for p in with_paper["orders"]},{po.pk})
+            self.assertEqual(SupplierOpeningBalanceEntry.objects.count(),2)
+
+    def test_selected_statement_rejects_invalid_and_other_supplier_pos(self):
+        with tenant_context(self.tenants[0]):
+            valid=self.order()
+            bad=[self.order(verified=False), self.order(status="DRAFT"),
+                 self.order(status="CANCELLED"), self.order(supplier_id=2)]
+            for ids in ([], [valid.pk,valid.pk], [99999999], *([valid.pk,p.pk] for p in bad)):
+                r=self.request(SupplierSelectedStatement,"post",data={"po_ids":ids},supplier_id=1)
+                self.assertEqual(r.status_code,400,r.data)
+            self.assertEqual(self.request(SupplierSelectedStatement,"post",role="cashier",data={"po_ids":[valid.pk]},supplier_id=1).status_code,403)
+            self.assertEqual(self.request(SupplierStatementChoices,role="cashier",supplier_id=1).status_code,403)
+        with tenant_context(self.tenants[1]):
+            self.assertEqual(self.request(SupplierSelectedStatement,"post",data={"po_ids":[valid.pk]},supplier_id=1).status_code,400)
+
+    def test_choice_list_has_all_supplier_pos_no_100_item_cap(self):
+        with tenant_context(self.tenants[0]):
+            chosen=self.order()
+            unknown=self.order(verified=False)
+            other=self.order(supplier_id=2)
+            PurchaseOrder.objects.bulk_create([PurchaseOrder(supplier_id=1,status="RECEIVED",payment_tracking_verified=True) for _ in range(105)])
+            r=self.request(SupplierStatementChoices,supplier_id=1)
+            self.assertEqual(r.status_code,200,r.data)
+            rows={po["id"]:po for po in r.data["orders"]}
+            self.assertEqual(len(rows),107)
+            self.assertTrue(rows[chosen.pk]["selectable"])
+            self.assertIn("Test shoe",rows[chosen.pk]["products"][0])
+            self.assertFalse(rows[unknown.pk]["selectable"])
+            self.assertIsNone(rows[unknown.pk]["current_due"])
+            self.assertNotIn(other.pk,rows)
